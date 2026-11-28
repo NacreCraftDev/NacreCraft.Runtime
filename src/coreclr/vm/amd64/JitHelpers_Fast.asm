@@ -23,6 +23,7 @@ EXTERN  g_card_table:QWORD
 EXTERN  g_region_shr:BYTE
 EXTERN  g_region_use_bitwise_write_barrier:BYTE
 EXTERN  g_region_to_generation_table:QWORD
+EXTERN  JIT_StackOverflowHelper:PROC
 
 ifdef FEATURE_MANUALLY_MANAGED_CARD_BUNDLES
 EXTERN g_card_bundle_table:QWORD
@@ -319,6 +320,15 @@ LEAF_ENTRY JIT_StackProbe, _TEXT
         ;   rax - is not preserved
         ;   r11 - is preserved
         ;
+        ; Before probing, check the thread's soft stack limit. The limit is the
+        ; OS guard page plus the reserved zone; crossing it throws a managed
+        ; StackOverflowException instead of letting the OS terminate the process.
+
+        mov     rax, gs:[10h]
+        add     rax, 20000h
+        cmp     r11, rax
+        jb      StackLimitReached
+
         ; NOTE: this helper will probe at least one page below the one pointed by rsp.
 
         mov     rax, rsp               ; rax points to some byte on the last probed page
@@ -332,6 +342,14 @@ ProbeLoop:
         jg      ProbeLoop              ; If (rax > r11), then we need to probe at least one more page.
 
         ret
+
+StackLimitReached:
+        ; [rsp]    = return address into the method prologue
+        ; [rsp+8]  = caller's return address (throw IP)
+        ; [rsp+16] = caller's stack pointer (throw SP)
+        mov     rcx, [rsp+8]
+        lea     rdx, [rsp+16]
+        jmp     JIT_StackOverflowHelper
 
 LEAF_END_MARKED JIT_StackProbe, _TEXT
 

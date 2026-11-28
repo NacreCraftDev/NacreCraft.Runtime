@@ -6159,6 +6159,17 @@ static LONG HandleManagedFaultFilter(EXCEPTION_POINTERS* ep, LPVOID pv)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+#ifndef TARGET_UNIX
+extern "C" void JIT_StackOverflowHelper(PCODE ip, UINT_PTR sp)
+{
+    CONTEXT context;
+    ClrCaptureContext(&context);
+    SetIP(&context, ip);
+    SetSP(&context, sp);
+    DispatchManagedException(CLRException::GetPreallocatedStackOverflowException(), &context, NULL);
+}
+#endif // !TARGET_UNIX
+
 void HandleManagedFault(EXCEPTION_RECORD* pExceptionRecord, CONTEXT* pContext)
 {
     WRAPPER_NO_CONTRACT;
