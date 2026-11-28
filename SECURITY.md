@@ -2,14 +2,24 @@
 
 ## Supported Versions
 
-The .NET Core and ASP.NET Core support policy, including supported versions can be found at the [.NET Core Support Policy Page](https://dotnet.microsoft.com/platform/support/policy/dotnet-core).
+NacreCraft.Runtime is a customized fork of the .NET runtime. Security fixes are provided for the
+current `main` branch of this repository only. The upstream .NET support policy does not apply to
+this fork.
 
 ## Reporting a Vulnerability
 
-Security issues and bugs should be reported privately to the Microsoft Security Response Center (MSRC), either by emailing secure@microsoft.com or via the portal at https://msrc.microsoft.com.
-You should receive a response within 24 hours. If for some reason you do not, please follow up via email to ensure we received your
-original message. Further information, including the MSRC PGP key, can be found in the [MSRC Report an Issue FAQ](https://www.microsoft.com/en-us/msrc/faqs-report-an-issue).
+Please report suspected security vulnerabilities privately through
+[GitHub Security Advisories](https://github.com/NacreCraftDev/NacreCraft.Runtime/security/advisories/new),
+or by contacting the maintainers through the organization page at
+<https://github.com/NacreCraftDev>.
 
-Reports via MSRC may qualify for the .NET Core Bug Bounty. Details of the .NET Core Bug Bounty including terms and conditions are at [https://aka.ms/corebounty](https://aka.ms/corebounty).
+Do not open a public issue for a suspected vulnerability.
 
-Please do not open issues for anything you think might have a security implication.
+Reports should include a description of the issue, the affected component, and a minimal
+reproduction when possible. We will acknowledge reports as soon as possible and keep the reporter
+informed about the assessment and the fix.
+
+## Upstream Issues
+
+If a vulnerability is present in unmodified upstream code, it may also be reported to the .NET
+team following the upstream [security policy](https://github.com/dotnet/runtime/blob/main/SECURITY.md).

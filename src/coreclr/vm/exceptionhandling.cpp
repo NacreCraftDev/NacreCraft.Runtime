@@ -3133,6 +3133,12 @@ void CallCatchFunclet(OBJECTREF throwable, BYTE* pHandlerIP, REGDISPLAY* pvRegDi
 
         EH_LOG((LL_INFO100, "Calling catch funclet at %p\n", pHandlerIP));
 
+#ifndef TARGET_UNIX
+        // The stack overflow that led here has been handled by a catch clause.
+        // Re-enable the JIT prologue stack limit check for the handler body.
+        NC_ResetStackOverflowInProgress();
+#endif // !TARGET_UNIX
+
         dwResumePC = pCodeManager->CallFunclet(throwable, pHandlerIP, pvRegDisplay, exInfo, false /* isFilterFunclet */);
 
         FixContext(pvRegDisplay->pCurrentContext);

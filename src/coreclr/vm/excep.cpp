@@ -6160,12 +6160,88 @@ static LONG HandleManagedFaultFilter(EXCEPTION_POINTERS* ep, LPVOID pv)
 }
 
 #ifndef TARGET_UNIX
-extern "C" void JIT_StackOverflowHelper(PCODE ip, UINT_PTR sp)
+// Set while a StackOverflowException raised by the JIT prologue check is being
+// dispatched. The dispatcher runs on the reserve zone above the soft stack
+// limit, so the check must not fire again until a managed handler is entered.
+static thread_local bool t_ncSOInProgress = false;
+
+bool NC_IsStackOverflowInProgress()
 {
+    return t_ncSOInProgress;
+}
+
+void NC_ResetStackOverflowInProgress()
+{
+    t_ncSOInProgress = false;
+}
+
+extern "C" void JIT_StackLimitCheck(UINT_PTR frameLow, PCODE ip, UINT_PTR sp)
+{
+    if (t_ncSOInProgress)
+    {
+        return;
+    }
+
+    Thread* pThread = GetThreadNULLOk();
+    if (pThread == NULL)
+    {
+        return;
+    }
+
+    UINT_PTR stackLimit = (UINT_PTR)pThread->GetCachedStackLimit();
+    UINT_PTR stackBase = (UINT_PTR)pThread->GetCachedStackBase();
+
+    if (stackLimit == 0 || stackBase <= stackLimit)
+    {
+        return;
+    }
+
+    // Keep a reserve zone above the hard stack limit for exception dispatch.
+    // The dispatch machinery (stack walking, managed helpers, funclet setup)
+    // runs on this reserve. For small thread stacks, reserve a quarter of the
+    // stack instead so that the check still leaves room to run.
+    UINT_PTR stackSize = stackBase - stackLimit;
+    UINT_PTR reserve = 128 * 1024;
+    if (reserve > stackSize / 4)
+    {
+        reserve = stackSize / 4;
+    }
+    UINT_PTR softLimit = stackLimit + reserve;
+
+    static LONG s_ncCalls = 0;
+    LONG ncCall = InterlockedIncrement(&s_ncCalls);
+    if (ncCall <= 3)
+    {
+        fprintf(stderr, "NCCHK n=%ld frameLow=%p limit=%p soft=%p ip=%p sp=%p\n",
+                (long)ncCall, (void*)frameLow, (void*)stackLimit, (void*)softLimit,
+                (void*)ip, (void*)sp);
+    }
+
+    if (frameLow >= softLimit)
+    {
+        return;
+    }
+
+    static LONG s_ncSOs = 0;
+    if (InterlockedIncrement(&s_ncSOs) <= 5)
+    {
+        fprintf(stderr, "NCCHK-SO n=%ld frameLow=%p limit=%p ip=%p sp=%p\n",
+                (long)ncCall, (void*)frameLow, (void*)stackLimit,
+                (void*)ip, (void*)sp);
+    }
+
+    t_ncSOInProgress = true;
+
     CONTEXT context;
     ClrCaptureContext(&context);
     SetIP(&context, ip);
     SetSP(&context, sp);
+
+    // The checked method has not established its frame yet. Attribute the
+    // exception to its caller at the call site, matching JVM semantics: the
+    // overflowing frame is skipped and the caller's try/catch can handle it.
+    Thread::VirtualUnwindCallFrame(&context);
+
     DispatchManagedException(CLRException::GetPreallocatedStackOverflowException(), &context, NULL);
 }
 #endif // !TARGET_UNIX
