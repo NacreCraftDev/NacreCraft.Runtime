@@ -3167,9 +3167,10 @@ void CallCatchFunclet(OBJECTREF throwable, BYTE* pHandlerIP, REGDISPLAY* pvRegDi
             fprintf(stderr, "NCCATCH resume=%p roff=%lld sp=%p callersp=%p\n",
                     (void*)dwResumePC, (long long)((TADDR)dwResumePC - ncCodeStart),
                     (void*)ncSp, (void*)callerTargetSp);
-            fprintf(stderr, "NCCATCH frame [sp]=%p [sp+8]=%p [sp+0x30]=%p [sp+0x38]=%p\n",
+            fprintf(stderr, "NCCATCH frame [sp]=%p [sp+8]=%p [sp+0x30]=%p [sp+0x38]=%p rbp=%p\n",
                     (void*)*(UINT_PTR*)ncSp, (void*)*(UINT_PTR*)(ncSp + 8),
-                    (void*)*(UINT_PTR*)(ncSp + 0x30), (void*)*(UINT_PTR*)(ncSp + 0x38));
+                    (void*)*(UINT_PTR*)(ncSp + 0x30), (void*)*(UINT_PTR*)(ncSp + 0x38),
+                    (void*)GetFP(pvRegDisplay->pCurrentContext));
             fprintf(stderr, "NCCATCH bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n",
                     ncBytes[0], ncBytes[1], ncBytes[2], ncBytes[3],
                     ncBytes[4], ncBytes[5], ncBytes[6], ncBytes[7]);

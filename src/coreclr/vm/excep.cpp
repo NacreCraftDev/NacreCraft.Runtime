@@ -6164,10 +6164,16 @@ static LONG HandleManagedFaultFilter(EXCEPTION_POINTERS* ep, LPVOID pv)
 // dispatched. The dispatcher runs on the reserve zone above the soft stack
 // limit, so the check must not fire again until a managed handler is entered.
 static thread_local bool t_ncSOInProgress = false;
+static thread_local bool t_ncSOSeen = false;
 
 bool NC_IsStackOverflowInProgress()
 {
     return t_ncSOInProgress;
+}
+
+bool NC_WasStackOverflowSeen()
+{
+    return t_ncSOSeen;
 }
 
 void NC_ResetStackOverflowInProgress()
@@ -6198,13 +6204,26 @@ extern "C" void JIT_StackLimitCheck(UINT_PTR frameLow, PCODE ip, UINT_PTR sp)
 
     // Keep a reserve zone above the hard stack limit for exception dispatch.
     // The dispatch machinery (stack walking, managed helpers, funclet setup)
-    // runs on this reserve. For small thread stacks, reserve a quarter of the
-    // stack instead so that the check still leaves room to run.
-    UINT_PTR stackSize = stackBase - stackLimit;
-    UINT_PTR reserve = 128 * 1024;
-    if (reserve > stackSize / 4)
+    // runs on this reserve. The size is configurable in KB through
+    // NC_STACK_RESERVE_KB; the default is 384KB. At most half of the stack is
+    // reserved so that small thread stacks still have room to run.
+    static UINT_PTR s_ncReserveBytes = 0;
+    if (s_ncReserveBytes == 0)
     {
-        reserve = stackSize / 4;
+        const char* env = getenv("NC_STACK_RESERVE_KB");
+        int kb = (env != nullptr) ? atoi(env) : 0;
+        if (kb <= 0)
+        {
+            kb = 384;
+        }
+        s_ncReserveBytes = (UINT_PTR)kb * 1024;
+    }
+
+    UINT_PTR stackSize = stackBase - stackLimit;
+    UINT_PTR reserve = s_ncReserveBytes;
+    if (reserve > stackSize / 2)
+    {
+        reserve = stackSize / 2;
     }
     UINT_PTR softLimit = stackLimit + reserve;
 
@@ -6239,6 +6258,7 @@ extern "C" void JIT_StackLimitCheck(UINT_PTR frameLow, PCODE ip, UINT_PTR sp)
     }
 
     t_ncSOInProgress = true;
+    t_ncSOSeen = true;
 
     CONTEXT context;
     ClrCaptureContext(&context);
@@ -6853,6 +6873,9 @@ VEH_ACTION WINAPI CLRVectoredExceptionHandlerPhase3(PEXCEPTION_POINTERS pExcepti
                     }
 #endif // defined(_DEBUG)
 
+                    fprintf(stderr, "NCAV code=%08x addr=%p ip=%p sp=%p\n",
+                            pExceptionRecord->ExceptionCode, pExceptionRecord->ExceptionAddress,
+                            (void*)GetIP(pContext), (void*)GetSP(pContext));
                     EEPOLICY_HANDLE_FATAL_ERROR_USING_EXCEPTION_INFO(COR_E_EXECUTIONENGINE, pExceptionInfo);
                 }
             }
