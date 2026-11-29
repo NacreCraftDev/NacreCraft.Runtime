@@ -1212,6 +1212,8 @@ static void RunMainInternal(Param* pParam)
     else
     {
         *pParam->piRetVal = (INT32)threadStart.Call_RetArgSlot(&stackVar);
+        fprintf(stderr, "NCRET val=%d hex=0x%08x piRetVal=%p\n",
+                (int)*pParam->piRetVal, (unsigned)*pParam->piRetVal, (void*)pParam->piRetVal);
         SetLatchedExitCode(*pParam->piRetVal);
     }
 

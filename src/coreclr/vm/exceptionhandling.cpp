@@ -3139,6 +3139,18 @@ void CallCatchFunclet(OBJECTREF throwable, BYTE* pHandlerIP, REGDISPLAY* pvRegDi
         NC_ResetStackOverflowInProgress();
 #endif // !TARGET_UNIX
 
+        static LONG s_ncCatchPrints = 0;
+        bool fNcCatchPrint = (InterlockedIncrement(&s_ncCatchPrints) <= 3);
+        PCODE ncCodeStart = 0;
+        if (fNcCatchPrint)
+        {
+            ncCodeStart = pMD->GetNativeCode();
+            fprintf(stderr, "NCCATCH handler=%p start=%p hoff=%lld sp=%p\n",
+                    (void*)(TADDR)pHandlerIP, (void*)ncCodeStart,
+                    (long long)((TADDR)pHandlerIP - ncCodeStart),
+                    (void*)GetSP(pvRegDisplay->pCurrentContext));
+        }
+
         dwResumePC = pCodeManager->CallFunclet(throwable, pHandlerIP, pvRegDisplay, exInfo, false /* isFilterFunclet */);
 
         FixContext(pvRegDisplay->pCurrentContext);
@@ -3147,6 +3159,21 @@ void CallCatchFunclet(OBJECTREF throwable, BYTE* pHandlerIP, REGDISPLAY* pvRegDi
         exInfo->MakeCallbacksRelatedToHandler(false, pThread, pMD, &exInfo->m_ClauseForCatch, (DWORD_PTR)pHandlerIP, spForDebugger);
         SetIP(pvRegDisplay->pCurrentContext, dwResumePC);
         callerTargetSp = CallerStackFrame::FromRegDisplay(pvRegDisplay).SP;
+
+        if (fNcCatchPrint)
+        {
+            UINT_PTR ncSp = GetSP(pvRegDisplay->pCurrentContext);
+            unsigned char* ncBytes = (unsigned char*)dwResumePC;
+            fprintf(stderr, "NCCATCH resume=%p roff=%lld sp=%p callersp=%p\n",
+                    (void*)dwResumePC, (long long)((TADDR)dwResumePC - ncCodeStart),
+                    (void*)ncSp, (void*)callerTargetSp);
+            fprintf(stderr, "NCCATCH frame [sp]=%p [sp+8]=%p [sp+0x30]=%p [sp+0x38]=%p\n",
+                    (void*)*(UINT_PTR*)ncSp, (void*)*(UINT_PTR*)(ncSp + 8),
+                    (void*)*(UINT_PTR*)(ncSp + 0x30), (void*)*(UINT_PTR*)(ncSp + 0x38));
+            fprintf(stderr, "NCCATCH bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+                    ncBytes[0], ncBytes[1], ncBytes[2], ncBytes[3],
+                    ncBytes[4], ncBytes[5], ncBytes[6], ncBytes[7]);
+        }
     }
 
     UINT_PTR targetSp = GetSP(pvRegDisplay->pCurrentContext);

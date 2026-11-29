@@ -2543,7 +2543,7 @@ void CodeGen::genAllocLclFrame(unsigned frameSize, regNumber initReg, bool* pIni
     // Only root function prologues are checked: funclet prologues run while an
     // exception is being dispatched, possibly close to the soft limit, and must
     // not trigger a nested overflow.
-    if (compiler->funCurrentFunc()->funKind == FuncKind::FUNC_ROOT)
+    if ((frameSize > 0) && (compiler->funCurrentFunc()->funKind == FuncKind::FUNC_ROOT))
     {
         GetEmitter()->emitIns_R_AR(INS_lea, EA_PTRSIZE, REG_STACK_PROBE_HELPER_ARG, REG_SPBASE, -(int)frameSize);
         regSet.verifyRegUsed(REG_STACK_PROBE_HELPER_ARG);

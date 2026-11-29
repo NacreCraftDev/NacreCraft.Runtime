@@ -6210,11 +6210,11 @@ extern "C" void JIT_StackLimitCheck(UINT_PTR frameLow, PCODE ip, UINT_PTR sp)
 
     static LONG s_ncCalls = 0;
     LONG ncCall = InterlockedIncrement(&s_ncCalls);
-    if (ncCall <= 3)
+    if (ncCall <= 30)
     {
-        fprintf(stderr, "NCCHK n=%ld frameLow=%p limit=%p soft=%p ip=%p sp=%p\n",
-                (long)ncCall, (void*)frameLow, (void*)stackLimit, (void*)softLimit,
-                (void*)ip, (void*)sp);
+        fprintf(stderr, "NCCHK n=%ld low=%p sp=%p base=%p lim=%p depthKB=%ld\n",
+                (long)ncCall, (void*)frameLow, (void*)sp, (void*)stackBase,
+                (void*)stackLimit, (long)((stackBase - sp) >> 10));
     }
 
     if (frameLow >= softLimit)
@@ -6223,11 +6223,19 @@ extern "C" void JIT_StackLimitCheck(UINT_PTR frameLow, PCODE ip, UINT_PTR sp)
     }
 
     static LONG s_ncSOs = 0;
-    if (InterlockedIncrement(&s_ncSOs) <= 5)
+    LONG ncSO = InterlockedIncrement(&s_ncSOs);
+    if (ncSO <= 5)
     {
-        fprintf(stderr, "NCCHK-SO n=%ld frameLow=%p limit=%p ip=%p sp=%p\n",
-                (long)ncCall, (void*)frameLow, (void*)stackLimit,
+        fprintf(stderr, "NCCHK-SO n=%ld low=%p lim=%p soft=%p ip=%p sp=%p\n",
+                (long)ncSO, (void*)frameLow, (void*)stackLimit, (void*)softLimit,
                 (void*)ip, (void*)sp);
+    }
+
+    static int s_noUnwind = -1;
+    if (s_noUnwind < 0)
+    {
+        const char* e = getenv("NC_SO_NO_UNWIND");
+        s_noUnwind = (e != NULL && e[0] == '1') ? 1 : 0;
     }
 
     t_ncSOInProgress = true;
@@ -6237,10 +6245,25 @@ extern "C" void JIT_StackLimitCheck(UINT_PTR frameLow, PCODE ip, UINT_PTR sp)
     SetIP(&context, ip);
     SetSP(&context, sp);
 
-    // The checked method has not established its frame yet. Attribute the
-    // exception to its caller at the call site, matching JVM semantics: the
-    // overflowing frame is skipped and the caller's try/catch can handle it.
-    Thread::VirtualUnwindCallFrame(&context);
+    if (ncSO <= 5)
+    {
+        fprintf(stderr, "NCCHK-SO pre  n=%ld ip=%p sp=%p noUnwind=%d\n",
+                (long)ncSO, (void*)GetIP(&context), (void*)GetSP(&context), s_noUnwind);
+    }
+
+    if (!s_noUnwind)
+    {
+        // The checked method has not established its frame yet. Attribute the
+        // exception to its caller at the call site, matching JVM semantics: the
+        // overflowing frame is skipped and the caller's try/catch can handle it.
+        Thread::VirtualUnwindCallFrame(&context);
+    }
+
+    if (ncSO <= 5)
+    {
+        fprintf(stderr, "NCCHK-SO post n=%ld ip=%p sp=%p\n",
+                (long)ncSO, (void*)GetIP(&context), (void*)GetSP(&context));
+    }
 
     DispatchManagedException(CLRException::GetPreallocatedStackOverflowException(), &context, NULL);
 }
