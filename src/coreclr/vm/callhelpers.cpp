@@ -56,22 +56,7 @@ void CallDescrWorkerWithHandler(
 
     BEGIN_CALL_TO_MANAGEDEX(fCriticalCall ? EEToManagedCriticalCall : EEToManagedDefault);
 
-#ifndef TARGET_UNIX
-    UINT64 ncBefore = pCallDescrData->returnValue[0];
-    UINT32 ncFpSize = pCallDescrData->fpReturnSize;
-    UINT32 ncSlots  = pCallDescrData->numStackSlots;
-#endif // !TARGET_UNIX
-
     CallDescrWorker(pCallDescrData);
-
-#ifndef TARGET_UNIX
-    if (NC_WasStackOverflowSeen())
-    {
-        fprintf(stderr, "NCRETVAL data=%p target=%p fp=%u slots=%u before=0x%llx after=0x%llx\n",
-                (void*)pCallDescrData, (void*)pCallDescrData->pTarget, ncFpSize, ncSlots,
-                (unsigned long long)ncBefore, (unsigned long long)pCallDescrData->returnValue[0]);
-    }
-#endif // !TARGET_UNIX
 
     END_CALL_TO_MANAGED();
 }
@@ -557,15 +542,6 @@ void MethodDescCallSite::CallTargetWorker(const ARG_SLOT *pArguments, ARG_SLOT *
     callDescrData.pMD = m_pMD;
     callDescrData.nArgsSize = m_argIt.GetArgSize();
 #endif
-
-#ifndef TARGET_UNIX
-    if (NC_WasStackOverflowSeen())
-    {
-        fprintf(stderr, "NCTARGET data=%p slots=%u fp=%u target=%p\n",
-                (void*)&callDescrData, callDescrData.numStackSlots, callDescrData.fpReturnSize,
-                (void*)callDescrData.pTarget);
-    }
-#endif // !TARGET_UNIX
 
     CallDescrWorkerWithHandler(&callDescrData);
 

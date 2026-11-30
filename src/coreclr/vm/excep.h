@@ -806,8 +806,6 @@ void ThrowResumeAfterCatchException(TADDR resumeSP, TADDR resumeIP);
 // State used by the JIT prologue stack limit check while a StackOverflowException
 // is being dispatched. While set, the check is suppressed so that exception
 // dispatch can run on the reserve zone above the soft stack limit.
-bool NC_IsStackOverflowInProgress();
-bool NC_WasStackOverflowSeen();
 void NC_ResetStackOverflowInProgress();
 #endif // !TARGET_UNIX
 

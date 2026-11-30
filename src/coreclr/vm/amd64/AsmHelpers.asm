@@ -529,6 +529,32 @@ NESTED_ENTRY CallEHFunclet, _TEXT
         ret
 NESTED_END CallEHFunclet, _TEXT
 
+; This helper invokes a catch funclet on a shallower stack, at the catcher frame's stack
+; pointer, instead of the stack where the exception was thrown. It is used for stack
+; overflow exceptions so that the catch body runs with the same stack it would have if the
+; stack had been physically unwound (JVM-style semantics).
+;
+; On entry:
+;   RCX = throwable
+;   RDX = PC to invoke
+;   R8  = address of CONTEXT record
+;   R9  = address of the location where the SP of funclet's caller should be saved
+;   [rsp+28h] = target stack pointer (the catcher frame's SP)
+;
+; CallEHFunclet saves and restores the callee-saved registers around the funclet call, so
+; only the stack pointer needs to be switched here. The function has no unwind info of its
+; own because it runs on two different stacks; a fault inside it is not recoverable.
+LEAF_ENTRY NC_CallEHFuncletOnStack, _TEXT
+        mov     r10, [rsp+28h]      ; target stack pointer
+        and     r10, -16            ; keep the ABI alignment
+        sub     r10, 16
+        mov     [r10], rsp          ; save the current (deep) stack pointer
+        mov     rsp, r10
+        call    CallEHFunclet       ; arguments are still in rcx/rdx/r8/r9
+        mov     rsp, [rsp]          ; restore the current stack pointer
+        ret
+LEAF_END NC_CallEHFuncletOnStack, _TEXT
+
 ; This helper enables us to call into a filter funclet by passing it the CallerSP to lookup the
 ; frame pointer for accessing the locals in the parent method.
 NESTED_ENTRY CallEHFilterFunclet, _TEXT

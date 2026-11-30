@@ -24,6 +24,8 @@ EXTERN  g_region_shr:BYTE
 EXTERN  g_region_use_bitwise_write_barrier:BYTE
 EXTERN  g_region_to_generation_table:QWORD
 EXTERN  JIT_StackLimitCheck:PROC
+EXTERN  JIT_StackOverflowDispatch:PROC
+EXTERN  RtlCaptureContext:PROC
 
 ifdef FEATURE_MANUALLY_MANAGED_CARD_BUNDLES
 EXTERN g_card_bundle_table:QWORD
@@ -358,9 +360,9 @@ NESTED_ENTRY JIT_StackProbe, _TEXT
         mov     [rsp+96], rax     ; rax points at the saved r11
 
         mov     rcx, [rax]        ; frameLow = lowest address of the frame being allocated
-        mov     rdx, [rax+48]     ; ip = return address in the checked method's prologue
-        lea     r8, [rax+56]      ; sp = stack pointer after the callee-saved pushes
         call    JIT_StackLimitCheck
+        test    eax, eax
+        jnz     StackOverflow
 
         mov     rax, [rsp+96]
         movaps  xmm0, 0[rsp]
@@ -392,6 +394,25 @@ ProbeLoop:
         pop     rdx
         pop     rcx
         ret
+
+StackOverflow:
+        ; The frame would cross the soft limit. Capture the context here, where
+        ; the nonvolatile registers still hold the checked method's caller values,
+        ; then replace IP/SP with the caller's call site and let the VM unwind one
+        ; frame and dispatch the preallocated StackOverflowException.
+        mov     r10, [rsp+96]      ; stack pointer after the callee-saved pushes
+        mov     rdx, [r10+48]      ; ip = return address in the checked method's prologue
+        lea     r8,  [r10+56]      ; sp = stack pointer at the call site
+        sub     rsp, 4E0h          ; CONTEXT (4D0h) plus ip/sp slots; keeps 16-byte alignment
+        mov     [rsp+4D0h], rdx
+        mov     [rsp+4D8h], r8
+        mov     rcx, rsp
+        call    RtlCaptureContext
+        mov     rcx, rsp
+        mov     rdx, [rsp+4D0h]
+        mov     r8,  [rsp+4D8h]
+        call    JIT_StackOverflowDispatch
+        int     3
 
 NESTED_END_MARKED JIT_StackProbe, _TEXT
 

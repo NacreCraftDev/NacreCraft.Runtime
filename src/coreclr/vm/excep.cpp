@@ -6164,34 +6164,28 @@ static LONG HandleManagedFaultFilter(EXCEPTION_POINTERS* ep, LPVOID pv)
 // dispatched. The dispatcher runs on the reserve zone above the soft stack
 // limit, so the check must not fire again until a managed handler is entered.
 static thread_local bool t_ncSOInProgress = false;
-static thread_local bool t_ncSOSeen = false;
-
-bool NC_IsStackOverflowInProgress()
-{
-    return t_ncSOInProgress;
-}
-
-bool NC_WasStackOverflowSeen()
-{
-    return t_ncSOSeen;
-}
 
 void NC_ResetStackOverflowInProgress()
 {
     t_ncSOInProgress = false;
 }
 
-extern "C" void JIT_StackLimitCheck(UINT_PTR frameLow, PCODE ip, UINT_PTR sp)
+// Fast check called from the JIT prologue helper. Returns 1 when the frame would
+// cross the soft stack limit. The actual context capture and dispatch happen in
+// JIT_StackOverflowDispatch, which is called from the assembly helper so that the
+// captured nonvolatile registers are the managed caller's values and not the
+// temporaries of this C++ function.
+extern "C" int JIT_StackLimitCheck(UINT_PTR frameLow)
 {
     if (t_ncSOInProgress)
     {
-        return;
+        return 0;
     }
 
     Thread* pThread = GetThreadNULLOk();
     if (pThread == NULL)
     {
-        return;
+        return 0;
     }
 
     UINT_PTR stackLimit = (UINT_PTR)pThread->GetCachedStackLimit();
@@ -6199,7 +6193,7 @@ extern "C" void JIT_StackLimitCheck(UINT_PTR frameLow, PCODE ip, UINT_PTR sp)
 
     if (stackLimit == 0 || stackBase <= stackLimit)
     {
-        return;
+        return 0;
     }
 
     // Keep a reserve zone above the hard stack limit for exception dispatch.
@@ -6227,65 +6221,30 @@ extern "C" void JIT_StackLimitCheck(UINT_PTR frameLow, PCODE ip, UINT_PTR sp)
     }
     UINT_PTR softLimit = stackLimit + reserve;
 
-    static LONG s_ncCalls = 0;
-    LONG ncCall = InterlockedIncrement(&s_ncCalls);
-    if (ncCall <= 30)
-    {
-        fprintf(stderr, "NCCHK n=%ld low=%p sp=%p base=%p lim=%p depthKB=%ld\n",
-                (long)ncCall, (void*)frameLow, (void*)sp, (void*)stackBase,
-                (void*)stackLimit, (long)((stackBase - sp) >> 10));
-    }
-
     if (frameLow >= softLimit)
     {
-        return;
-    }
-
-    static LONG s_ncSOs = 0;
-    LONG ncSO = InterlockedIncrement(&s_ncSOs);
-    if (ncSO <= 5)
-    {
-        fprintf(stderr, "NCCHK-SO n=%ld low=%p lim=%p soft=%p ip=%p sp=%p\n",
-                (long)ncSO, (void*)frameLow, (void*)stackLimit, (void*)softLimit,
-                (void*)ip, (void*)sp);
-    }
-
-    static int s_noUnwind = -1;
-    if (s_noUnwind < 0)
-    {
-        const char* e = getenv("NC_SO_NO_UNWIND");
-        s_noUnwind = (e != NULL && e[0] == '1') ? 1 : 0;
+        return 0;
     }
 
     t_ncSOInProgress = true;
-    t_ncSOSeen = true;
+    return 1;
+}
 
-    CONTEXT context;
-    ClrCaptureContext(&context);
-    SetIP(&context, ip);
-    SetSP(&context, sp);
+// Called from the assembly helper with a context captured there, so that the
+// nonvolatile registers in it are the managed caller's values. Attributes the
+// exception to the caller of the method whose prologue check failed and
+// dispatches the preallocated StackOverflowException.
+extern "C" DECLSPEC_NORETURN void JIT_StackOverflowDispatch(CONTEXT* pContext, UINT_PTR ip, UINT_PTR sp)
+{
+    SetIP(pContext, ip);
+    SetSP(pContext, sp);
 
-    if (ncSO <= 5)
-    {
-        fprintf(stderr, "NCCHK-SO pre  n=%ld ip=%p sp=%p noUnwind=%d\n",
-                (long)ncSO, (void*)GetIP(&context), (void*)GetSP(&context), s_noUnwind);
-    }
+    // The checked method has not established its frame yet. Attribute the
+    // exception to its caller at the call site, matching JVM semantics: the
+    // overflowing frame is skipped and the caller's try/catch can handle it.
+    Thread::VirtualUnwindCallFrame(pContext);
 
-    if (!s_noUnwind)
-    {
-        // The checked method has not established its frame yet. Attribute the
-        // exception to its caller at the call site, matching JVM semantics: the
-        // overflowing frame is skipped and the caller's try/catch can handle it.
-        Thread::VirtualUnwindCallFrame(&context);
-    }
-
-    if (ncSO <= 5)
-    {
-        fprintf(stderr, "NCCHK-SO post n=%ld ip=%p sp=%p\n",
-                (long)ncSO, (void*)GetIP(&context), (void*)GetSP(&context));
-    }
-
-    DispatchManagedException(CLRException::GetPreallocatedStackOverflowException(), &context, NULL);
+    DispatchManagedException(CLRException::GetPreallocatedStackOverflowException(), pContext, NULL);
 }
 #endif // !TARGET_UNIX
 
@@ -6873,9 +6832,6 @@ VEH_ACTION WINAPI CLRVectoredExceptionHandlerPhase3(PEXCEPTION_POINTERS pExcepti
                     }
 #endif // defined(_DEBUG)
 
-                    fprintf(stderr, "NCAV code=%08x addr=%p ip=%p sp=%p\n",
-                            pExceptionRecord->ExceptionCode, pExceptionRecord->ExceptionAddress,
-                            (void*)GetIP(pContext), (void*)GetSP(pContext));
                     EEPOLICY_HANDLE_FATAL_ERROR_USING_EXCEPTION_INFO(COR_E_EXECUTIONENGINE, pExceptionInfo);
                 }
             }
