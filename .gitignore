@@ -368,3 +368,6 @@ test:.cs
 *.tempLog.xml
 *.testResults.xml
 *.testStats.csv
+
+# Local-only tooling (release helper, scratch files)
+.local/
