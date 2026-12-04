@@ -41,9 +41,11 @@ No vectored-exception-handler fallback is involved.
    the helper's own temporaries (observed: `R15` holding the fault IP), which corrupts the native
    call chain when the context is restored.
 5. **Physical unwind of the catch funclet.** CoreCLR funclets normally run on the throwing stack.
-   For this SOE the catch funclet is invoked on the catcher frame's stack, so the catch body has
-   the stack space of its own frame and the funclet's physical layout matches its
-   `CallerStackFrame`.
+   For this SOE a JIT-compiled catch funclet is invoked on the catcher frame's stack, so the catch
+   body has the stack space of its own frame and the funclet's physical layout matches its
+   `CallerStackFrame`. ReadyToRun funclets (CoreLib, including the reflection invoker's wrapping
+   catch) keep the regular throwing-stack invocation; the reserve provides room for their catch body
+   and for any exception it throws.
 6. **Nonvolatile registers materialized first.** Reusing the stack below the catcher frame
    overwrites the slots where the catcher's callee saved `rbp/rbx/r12-r15`. The catcher's
    nonvolatile registers are therefore materialized into the context **before** the funclet runs,
@@ -58,6 +60,9 @@ No vectored-exception-handler fallback is involved.
 - A stack overflow raised by deep recursion is catchable with `catch (StackOverflowException)` or
   `catch (Exception)`; repeated overflows, `GC.Collect()` inside the catch, local writes and return
   values inside the catch, and `localloc` frames all work.
+- A catch above a `System.Reflection.MethodBase.Invoke` frame works: the reflection invoker's
+  ReadyToRun catch runs on the throwing stack and wraps the overflow in `TargetInvocationException`,
+  which the caller can catch.
 - The NacreCraft dedicated server runs on a build of this fork (ready in ~2 s, listening on
   port 25565, main loop running without exceptions).
 - `Exception.StackTrace` for the preallocated SOE is `null` (CoreCLR intentionally skips stack
@@ -70,6 +75,8 @@ No vectored-exception-handler fallback is involved.
 - Windows x64 only for now; Linux/arm64 ports of the assembly pieces are not implemented.
 - `finally`/`filter` funclets still run on the throwing stack; debugger/profiler and thread-pool
   regressions have not been validated.
+- Only JIT-compiled catch funclets get the catcher-stack layout. ReadyToRun catches (CoreLib and the
+  reflection invoker) run on the throwing stack and rely on the reserve.
 - The check is currently a call per frame; inlining it as `cmp`/`jb` plus a cold stub is planned.
 
 ## Building

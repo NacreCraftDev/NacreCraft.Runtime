@@ -3152,13 +3152,20 @@ void CallCatchFunclet(OBJECTREF throwable, BYTE* pHandlerIP, REGDISPLAY* pvRegDi
 #endif // !TARGET_UNIX
 
 #ifndef TARGET_UNIX
-        if (OBJECTREFToObject(throwable) == OBJECTREFToObject(CLRException::GetPreallocatedStackOverflowException()))
+        if (OBJECTREFToObject(throwable) == OBJECTREFToObject(CLRException::GetPreallocatedStackOverflowException())
+            && !pMD->GetModule()->IsReadyToRun())
         {
             // Stack overflow raised by the JIT prologue check: run the catch funclet on the
             // catcher frame's stack instead of the stack where the overflow was detected.
             // The funclet then runs with the stack space of its own frame (JVM-style
             // unwound-handler semantics) and its physical stack layout matches the
             // CallerStackFrame recorded for it.
+            //
+            // ReadyToRun funclets expect the frame layout of the original stack; moving
+            // them to the catcher stack corrupts their unwind state (observed as an
+            // internal CLR error when the reflection invoker's wrapping catch handled the
+            // overflow). Those methods keep the regular funclet invocation; the reserve
+            // zone is large enough for the catch body and any exception it throws.
             //
             // Materialize the catcher's nonvolatile registers into the context before the
             // funclet reuses the stack below the catcher frame. The exception dispatch
