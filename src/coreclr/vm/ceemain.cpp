@@ -594,6 +594,19 @@ void FatalErrorHandler(UINT errorCode, LPCWSTR pszMessage)
 
 void EEStartupHelper()
 {
+    // NacreCraftRuntime supports Windows, Linux and macOS on x64 and arm64 only. Refuse to start
+    // anything else before the runtime initializes, so an unsupported build fails with one clear
+    // message instead of a platform-specific crash or a silently degraded runtime.
+#if !((defined(TARGET_WINDOWS) || defined(TARGET_LINUX) || defined(TARGET_OSX)) && \
+      !defined(TARGET_ANDROID) && !defined(TARGET_IOS) && !defined(TARGET_TVOS) && !defined(TARGET_MACCATALYST) && \
+      (defined(TARGET_AMD64) || defined(TARGET_ARM64)))
+    fprintf(stderr, "%s",
+        ":(\n"
+        "You are running on a platform not supported by NacreCraftRuntime. NacreCraftRuntime only supports Windows, Mac, and Linux on Arm64 and x64 architectures. You can try running the target program again on a supported architecture\n");
+    fflush(stderr);
+    ExitProcess(1);
+#endif
+
     CONTRACTL
     {
         THROWS;
