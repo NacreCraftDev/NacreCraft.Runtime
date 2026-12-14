@@ -802,12 +802,10 @@ VOID DECLSPEC_NORETURN ContinueExceptionInterceptionUnwind();
 void ThrowResumeAfterCatchException(TADDR resumeSP, TADDR resumeIP);
 #endif // FEATURE_INTERPRETER
 
-#ifndef TARGET_UNIX
 // State used by the JIT prologue stack limit check while a StackOverflowException
 // is being dispatched. While set, the check is suppressed so that exception
 // dispatch can run on the reserve zone above the soft stack limit.
 void NC_ResetStackOverflowInProgress();
-#endif // !TARGET_UNIX
 
 #endif // !DACCESS_COMPILE
 

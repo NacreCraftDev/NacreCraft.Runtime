@@ -3084,12 +3084,10 @@ PropagateForeignExceptionThroughNativeFrames(IN     PEXCEPTION_RECORD   pExcepti
 
 #endif // HOST_WINDOWS
 
-#ifndef TARGET_UNIX
 // Runs a catch funclet on the given (shallower) stack pointer instead of the current stack.
-// Implemented in amd64/AsmHelpers.asm.
+// Implemented in amd64/AsmHelpers.asm on Windows and amd64/asmhelpers.S on Unix.
 extern "C" UINT_PTR NC_CallEHFuncletOnStack(void* throwable, void* pHandler, CONTEXT* pContext,
                                             UINT_PTR* pFuncletCallerSP, UINT_PTR targetStack);
-#endif // !TARGET_UNIX
 
 void CallCatchFunclet(OBJECTREF throwable, BYTE* pHandlerIP, REGDISPLAY* pvRegDisplay, ExInfo* exInfo)
 {
@@ -3107,11 +3105,9 @@ void CallCatchFunclet(OBJECTREF throwable, BYTE* pHandlerIP, REGDISPLAY* pvRegDi
     exInfo->m_ScannedStackRange.ExtendUpperBound(exInfo->m_frameIter.m_crawl.GetRegisterSet()->SP);
     DWORD_PTR dwResumePC = 0;
     UINT_PTR callerTargetSp = 0;
-#ifndef TARGET_UNIX
     // Set when the catcher's nonvolatile registers were materialized before the
     // catch funclet ran on the catcher's stack (stack overflow path).
     bool fNcNonvolatilesUpdated = false;
-#endif
 #if defined(HOST_AMD64) && defined(HOST_WINDOWS)
     size_t targetSSP = exInfo->m_frameIter.m_crawl.GetRegisterSet()->SSP;
     // Verify the SSP points to the slot that matches the ControlPC of the frame containing the catch funclet.
@@ -3145,15 +3141,14 @@ void CallCatchFunclet(OBJECTREF throwable, BYTE* pHandlerIP, REGDISPLAY* pvRegDi
 
         EH_LOG((LL_INFO100, "Calling catch funclet at %p\n", pHandlerIP));
 
-#ifndef TARGET_UNIX
         // The stack overflow that led here has been handled by a catch clause.
         // Re-enable the JIT prologue stack limit check for the handler body.
         NC_ResetStackOverflowInProgress();
-#endif // !TARGET_UNIX
 
-#ifndef TARGET_UNIX
+#ifndef TARGET_OSX
         if (OBJECTREFToObject(throwable) == OBJECTREFToObject(CLRException::GetPreallocatedStackOverflowException())
-            && !pMD->GetModule()->IsReadyToRun())
+            && !pMD->GetModule()->IsReadyToRun()
+            && !pMD->GetModule()->IsSystem())
         {
             // Stack overflow raised by the JIT prologue check: run the catch funclet on the
             // catcher frame's stack instead of the stack where the overflow was detected.
@@ -3186,7 +3181,7 @@ void CallCatchFunclet(OBJECTREF throwable, BYTE* pHandlerIP, REGDISPLAY* pvRegDi
                 (UINT_PTR)GetSP(pvRegDisplay->pCurrentContext));
         }
         else
-#endif // !TARGET_UNIX
+#endif // !TARGET_OSX
         {
             dwResumePC = pCodeManager->CallFunclet(throwable, pHandlerIP, pvRegDisplay, exInfo, false /* isFilterFunclet */);
         }
@@ -3259,9 +3254,7 @@ void CallCatchFunclet(OBJECTREF throwable, BYTE* pHandlerIP, REGDISPLAY* pvRegDi
     // Sync managed exception state, for the managed thread, based upon any active exception tracker
     pThread->SyncManagedExceptionState(false);
 
-#ifndef TARGET_UNIX
     if (!fNcNonvolatilesUpdated)
-#endif
     {
         ExInfo::UpdateNonvolatileRegisters(pvRegDisplay->pCurrentContext, pvRegDisplay, FALSE);
     }

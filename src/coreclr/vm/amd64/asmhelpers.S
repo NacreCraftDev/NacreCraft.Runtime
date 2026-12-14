@@ -405,6 +405,35 @@ NESTED_ENTRY CallEHFunclet, _TEXT, NoHandler
         ret
 NESTED_END CallEHFunclet, _TEXT
 
+#ifndef TARGET_OSX
+// This helper invokes a catch funclet on a shallower stack, at the catcher frame's
+// stack pointer, instead of the stack where the exception was thrown. It mirrors
+// the Windows amd64/AsmHelpers.asm implementation for System V.
+//
+// On entry:
+//   RDI = throwable
+//   RSI = PC to invoke
+//   RDX = address of CONTEXT record
+//   RCX = address of the location where the SP of funclet's caller should be saved
+//   R8  = target stack pointer (the catcher frame's SP)
+//
+// CallEHFunclet saves and restores the callee-saved registers around the funclet
+// call, so only the stack pointer needs to be switched here. There is no unwind
+// info for this symbol because it runs on two different stacks.
+    .globl NC_CallEHFuncletOnStack
+    .type NC_CallEHFuncletOnStack, @function
+NC_CallEHFuncletOnStack:
+        mov     r10, r8
+        and     r10, -16            // keep the ABI alignment
+        sub     r10, 16
+        mov     [r10], rsp          // save the current (deep) stack pointer
+        mov     rsp, r10
+        call    C_FUNC(CallEHFunclet) // arguments are still in rdi/rsi/rdx/rcx
+        mov     rsp, [rsp]          // restore the current stack pointer
+        ret
+    .size NC_CallEHFuncletOnStack, .-NC_CallEHFuncletOnStack
+#endif // !TARGET_OSX
+
 // This helper enables us to call into a filter funclet by passing it the CallerSP to lookup the
 // frame pointer for accessing the locals in the parent method.
 NESTED_ENTRY CallEHFilterFunclet, _TEXT, NoHandler
