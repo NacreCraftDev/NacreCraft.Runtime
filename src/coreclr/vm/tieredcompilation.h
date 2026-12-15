@@ -128,6 +128,7 @@ private:
 
 private:
     SList<SListElem<NativeCodeVersion>> m_methodsToOptimize;
+    SList<SListElem<NativeCodeVersion>> m_priorityMethodsToOptimize;
     UINT32 m_countOfMethodsToOptimize;
     UINT32 m_countOfNewMethodsCalledDuringDelay;
     SArray<MethodDesc*>* m_methodsPendingCountingForTier1;

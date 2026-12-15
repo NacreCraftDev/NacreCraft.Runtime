@@ -28,6 +28,88 @@ XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 
 extern ICorJitHost* g_jitHost;
 
+// NacreCraft: build the canonical metadata type name used by the startup profile config files:
+// Namespace.Outer+Inner, with generic definitions keeping their metadata `N arity suffix.
+static bool NcFormatTypeName(ICorJitInfo* compHnd, CORINFO_METHOD_HANDLE methodHnd, char* buffer, size_t bufferSize)
+{
+    if (compHnd == nullptr || methodHnd == nullptr || buffer == nullptr || bufferSize == 0)
+        return false;
+    buffer[0] = '\0';
+
+    const char* className = nullptr;
+    const char* namespaceName = nullptr;
+    const char* enclosingClassNames[32] = {};
+    const size_t enclosingCapacity = sizeof(enclosingClassNames) / sizeof(enclosingClassNames[0]);
+    compHnd->getMethodNameFromMetadata(
+        methodHnd, &className, &namespaceName, enclosingClassNames, enclosingCapacity);
+    if (className == nullptr || className[0] == '\0')
+        return false;
+
+    size_t pos = 0;
+    auto appendPart = [&](const char* text) -> bool
+    {
+        if (text == nullptr || text[0] == '\0')
+            return true;
+        size_t length = strlen(text);
+        if (pos + length >= bufferSize)
+            return false;
+        memcpy(buffer + pos, text, length);
+        pos += length;
+        buffer[pos] = '\0';
+        return true;
+    };
+    auto appendChar = [&](char c) -> bool
+    {
+        if (pos + 1 >= bufferSize)
+            return false;
+        buffer[pos++] = c;
+        buffer[pos] = '\0';
+        return true;
+    };
+
+    if (namespaceName != nullptr && namespaceName[0] != '\0')
+    {
+        if (!appendPart(namespaceName) || !appendChar('.'))
+            return false;
+    }
+
+    size_t enclosingCount = 0;
+    while (enclosingCount < enclosingCapacity && enclosingClassNames[enclosingCount] != nullptr)
+        ++enclosingCount;
+
+    // Enclosing classes are returned from innermost to outermost.
+    for (size_t i = enclosingCount; i > 0; --i)
+    {
+        if (!appendPart(enclosingClassNames[i - 1]) || !appendChar('+'))
+            return false;
+    }
+
+    return appendPart(className);
+}
+
+static int NcQueryTypeWeightMilli(ICorJitInfo* compHnd, CORINFO_METHOD_HANDLE methodHnd, const char* keyPrefix)
+{
+    if (g_jitHost == nullptr)
+        return 1000;
+
+    char typeName[1024];
+    if (!NcFormatTypeName(compHnd, methodHnd, typeName, sizeof(typeName)))
+        return 1000;
+
+    char key[1100];
+    int length = snprintf(key, sizeof(key), "%s%s", keyPrefix, typeName);
+    if (length < 0 || static_cast<size_t>(length) >= sizeof(key))
+        return 1000;
+
+    const char* value = g_jitHost->getStringConfigValue(key);
+    if (value == nullptr)
+        return 1000;
+
+    int weightMilli = atoi(value);
+    g_jitHost->freeStringConfigValue(value);
+    return (weightMilli > 0) ? weightMilli : 1000;
+}
+
 unsigned Compiler::jitTotalMethodCompiled = 0;
 
 #if defined(DEBUG)
@@ -2436,6 +2518,20 @@ void Compiler::compInitOptions(JitFlags* jitFlags)
     fgPgoSynthesized = false;
     fgPgoConsistent  = false;
     fgPgoDynamic     = false;
+
+    compNcPgoWeightMilli  = 1000;
+    compNcTierWeightMilli = 1000;
+    if (!compIsForInlining())
+    {
+        if (JitConfig.NcTierWeightsEnabled() != 0)
+        {
+            compNcTierWeightMilli = NcQueryTypeWeightMilli(info.compCompHnd, info.compMethodHnd, "NcTierWeight:");
+        }
+        if (jitFlags->IsSet(JitFlags::JIT_FLAG_BBOPT) && JitConfig.NcPgoWeightsEnabled() != 0)
+        {
+            compNcPgoWeightMilli = NcQueryTypeWeightMilli(info.compCompHnd, info.compMethodHnd, "NcPgoWeight:");
+        }
+    }
 
     if (jitFlags->IsSet(JitFlags::JIT_FLAG_BBOPT))
     {

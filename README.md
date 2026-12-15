@@ -82,6 +82,64 @@ catcher frame's stack. No vectored-exception-handler fallback is involved.
   reserve.
 - The check is currently a call per frame; inlining it as `cmp`/`jb` plus a cold stub is planned.
 
+### Startup profile weights (experimental)
+
+The runtime can read two optional JSON files from the application base directory
+(`AppContext.BaseDirectory`, exposed by the host as `APP_CONTEXT_BASE_DIRECTORY`) during CLR startup,
+before any managed code runs. They let a frequently restarted application provide static hotness
+hints instead of waiting for tiered compilation and dynamic PGO to warm up:
+
+- `nacre-tiering.json`: per-type tier-promotion weights.
+- `nacre-pgo.json`: per-type PGO optimization weights.
+
+Both files are optional and share the same format: a JSON object (comments are allowed) mapping a
+canonical metadata type name to a positive number:
+
+```json
+{
+  "NacreCraft.Network.PacketProcessor": 30.0,
+  "NacreCraft.World.ChunkManager": 2.0
+}
+```
+
+Type names are metadata full names: namespace separated by `.`, nested types by `+`
+(`Namespace.Outer+Inner`), generic type definitions keep the backtick arity suffix
+(``System.Collections.Generic.List`1``). No assembly name or generic instantiation is used. A weight
+applies to the type definition and therefore to every method declared on that type and to all generic
+instantiations of it. Dynamic methods and non-TypeDef types are ignored. Missing files are silent;
+malformed files print a warning to stderr and are ignored; invalid entries are skipped.
+
+Tiering weights (`nacre-tiering.json`, range `0.01`-`100.0`, default `1.0`):
+
+- Call-count threshold for each method's code version is scaled to `ceil(baseThreshold / weight)`,
+  clamped to `[1, 65535]` (applied after the existing cast-helper halving rule).
+- Weights greater than `1.0` are placed in a high-priority optimization queue so they are jit-compiled
+  ahead of normal methods.
+- If the file contains any weight greater than `1.0`, the initial call-counting delay is skipped for
+  the process so weighted methods can start counting calls immediately during startup. If all weights
+  are `<= 1.0`, the delay is unchanged.
+- OSR: the JIT scales `TC_OnStackReplacement_InitialCounter` by `1 / weight` (rounded up, minimum 1)
+  for the root method, so loops in configured types trigger OSR sooner.
+
+PGO weights (`nacre-pgo.json`, range `0.05`-`16.0`, default `1.0`):
+
+- The weight multiplies the JIT's profile-scale coefficient for the default `ExtendedDefaultPolicy`
+  inliner when the root method has profile weights. With trusted profile data the formula is
+  `multiplier *= (1 - profTrust) + min(profileFrequency, 1) * (profScale * pgoWeight)`; without
+  trusted profile data it is `multiplier *= min(profileFrequency, 1) * (profScale * pgoWeight)`.
+  Weights above `1.0` make PGO-hot callsites in the configured type more attractive to inline; weights
+  below `1.0` dampen the profile influence.
+- In this version the PGO weight applies to profile-driven inlining in `ExtendedDefaultPolicy` only
+  and only when profile data exists.
+
+Set `NC_PROFILE_TRACE=1` to print startup config loading, matched tiering weights/thresholds, queue
+priority, OSR/JIT weight lookups, and malformed-entry details to stderr.
+
+Limits: type-definition granularity only (no per-method, wildcard, or assembly matching); shared
+generic definitions share one weight; presence of any tiering weight `> 1.0` disables the initial
+call-counting delay process-wide; the config files are read once at startup and not reloaded; custom
+hosts that do not provide the `APP_CONTEXT_BASE_DIRECTORY` runtime property skip the files.
+
 ## Building
 
 On Windows, from the repository root:

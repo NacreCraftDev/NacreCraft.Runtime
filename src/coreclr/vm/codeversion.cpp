@@ -12,6 +12,7 @@
 #ifdef FEATURE_CODE_VERSIONING
 #include "threadsuspend.h"
 #include "methoditer.h"
+#include "ncprofileconfig.h"
 #ifdef DDEBUGGING_SUPPORTED
 #include "../debug/ee/debugger.h"
 #include "../debug/ee/walker.h"
@@ -1769,7 +1770,7 @@ PCODE CodeVersionManager::PublishVersionableCodeIfNecessary(
                     // - Currently, there is only one call-counted tier in the normal flow of tier transitions for a method. In
                     //   the future there may be more call-counted tiers. Those code versions should be jitted and activated in
                     //   the background and would not reach this path.
-                    if (g_pConfig->TieredCompilation_CallCountingDelayMs() != 0)
+                    if (g_pConfig->TieredCompilation_CallCountingDelayMs() != 0 && !NCProfileConfig::ShouldDisableTieringDelay())
                     {
                         handleCallCountingForFirstCall = true;
                     }

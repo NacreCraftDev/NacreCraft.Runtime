@@ -757,6 +757,13 @@ RELEASE_CONFIG_INTEGER(JitCollect64BitCounts, "JitCollect64BitCounts", 0) // Col
 
 // Profile consumption options
 RELEASE_CONFIG_INTEGER(JitDisablePGO, "JitDisablePGO", 0)     // Ignore PGO data for all methods
+
+// NacreCraft startup profile weights. The runtime host answers these keys; other hosts return the defaults.
+RELEASE_CONFIG_INTEGER(NcPgoWeightsEnabled, "NcPgoWeightsEnabled", 0)
+RELEASE_CONFIG_INTEGER(NcTierWeightsEnabled, "NcTierWeightsEnabled", 0)
+RELEASE_CONFIG_INTEGER(NcProfileTrace, "NcProfileTrace", 0)
+
+
 CONFIG_STRING(JitEnablePGORange, "JitEnablePGORange")         // Enable PGO data for only some methods
 CONFIG_INTEGER(JitRandomEdgeCounts, "JitRandomEdgeCounts", 0) // Substitute random values for edge counts
 CONFIG_INTEGER(JitCrossCheckDevirtualizationAndPGO, "JitCrossCheckDevirtualizationAndPGO", 0)

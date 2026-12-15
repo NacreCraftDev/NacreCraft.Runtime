@@ -1853,7 +1853,8 @@ double ExtendedDefaultPolicy::DetermineMultiplier()
         //     for the whole caller.
         //
         const double profileTrustCoef = (double)JitConfig.JitExtDefaultPolicyProfTrust() / 10.0;
-        const double profileScale     = (double)JitConfig.JitExtDefaultPolicyProfScale() / 10.0;
+        const double ncPgoWeight      = (double)m_RootCompiler->compNcPgoWeightMilli / 1000.0;
+        const double profileScale     = ((double)JitConfig.JitExtDefaultPolicyProfScale() / 10.0) * ncPgoWeight;
 
         if (m_RootCompiler->fgHaveTrustedProfileWeights())
         {
@@ -1863,7 +1864,13 @@ double ExtendedDefaultPolicy::DetermineMultiplier()
         {
             multiplier *= min(m_ProfileFrequency, 1.0) * profileScale;
         }
-        JITDUMP("\nCallsite has profile data: %g.  Multiplier limited to %g.", m_ProfileFrequency, multiplier);
+        JITDUMP("\nCallsite has profile data: %g (NcPgoWeight=%g).  Multiplier limited to %g.", m_ProfileFrequency,
+                ncPgoWeight, multiplier);
+        if (JitConfig.NcProfileTrace() != 0)
+        {
+            printf("NCPROF: jit pgo policy frequency=%g weightMilli=%d profileScale=%g multiplier=%g\n",
+                   m_ProfileFrequency, m_RootCompiler->compNcPgoWeightMilli, profileScale, multiplier);
+        }
     }
 
     // Slow down if there are already too many locals

@@ -160,6 +160,7 @@
 #include "disassembler.h"
 #include "jithost.h"
 #include "pgo.h"
+#include "ncprofileconfig.h"
 #include "pendingload.h"
 #include "cdacplatformmetadata.hpp"
 #include "minipal/time.h"
@@ -673,6 +674,8 @@ void EEStartupHelper()
         {
             IfFailGoLog(g_pConfig->sync());
         }
+
+        NCProfileConfig::Initialize();
 
         Thread::StaticInitialize();
 

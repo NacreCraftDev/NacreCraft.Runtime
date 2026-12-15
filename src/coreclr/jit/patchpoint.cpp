@@ -192,9 +192,28 @@ private:
     {
         int initialCounterValue = JitConfig.TC_OnStackReplacement_InitialCounter();
 
+        if (initialCounterValue > 0 && compiler->compNcTierWeightMilli != 1000)
+        {
+            int64_t scaledCounter =
+                (static_cast<int64_t>(initialCounterValue) * 1000 + compiler->compNcTierWeightMilli - 1) /
+                compiler->compNcTierWeightMilli;
+            if (scaledCounter < 1)
+                scaledCounter = 1;
+            else if (scaledCounter > 0x7fffffff)
+                scaledCounter = 0x7fffffff;
+            initialCounterValue = static_cast<int>(scaledCounter);
+        }
+
         if (initialCounterValue < 0)
         {
             initialCounterValue = 0;
+        }
+
+        if (JitConfig.NcProfileTrace() != 0)
+        {
+            printf("NCPROF: jit osr counter weightMilli=%d base=%d effective=%d\n",
+                   compiler->compNcTierWeightMilli, JitConfig.TC_OnStackReplacement_InitialCounter(),
+                   initialCounterValue);
         }
 
         GenTree* initialCounterNode = compiler->gtNewIconNode(initialCounterValue, TYP_INT);

@@ -7,6 +7,7 @@ include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR})
 include_directories(${ARCH_SOURCES_DIR})
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../interop/inc)
 include_directories(${CLR_SRC_NATIVE_DIR})
+include_directories(${CLR_SRC_NATIVE_DIR}/external)
 include_directories(${RUNTIME_DIR})
 
 # needed when zLib compression is used
@@ -352,6 +353,7 @@ set(VM_SOURCES_WKS
     multicorejitplayer.cpp # Condition="'$(FeatureMulticoreJIT)' == 'true'
     nativeeventsource.cpp
     nativelibrary.cpp
+    ncprofileconfig.cpp
     nativelibrarynative.cpp
     olevariant.cpp
     pendingload.cpp
@@ -460,6 +462,7 @@ set(VM_HEADERS_WKS
     multicorejit.h
     multicorejitimpl.h
     nativeeventsource.h
+    ncprofileconfig.h
     olevariant.h
     pendingload.h
     profdetach.h

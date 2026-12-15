@@ -6,6 +6,7 @@
 #ifdef FEATURE_TIERED_COMPILATION
 
 #include "callcounting.h"
+#include "ncprofileconfig.h"
 #include "threadsuspend.h"
 
 #ifndef DACCESS_COMPILE
@@ -685,6 +686,35 @@ bool CallCountingManager::SetCodeEntryPoint(
             if (methodDesc->GetMethodTable() == g_pCastHelpers)
             {
                 callCountThreshold = max<CallCount>(1, (CallCount)(callCountThreshold / 2));
+            }
+
+            if (NCProfileConfig::HasTieringWeights())
+            {
+                int ncTierWeightMilli = NCProfileConfig::GetTieringWeightMilli(methodDesc);
+                if (ncTierWeightMilli != 1000)
+                {
+                    CallCount baseThreshold = callCountThreshold;
+                    UINT64 scaledThreshold =
+                        (static_cast<UINT64>(callCountThreshold) * 1000 + static_cast<UINT64>(ncTierWeightMilli) - 1) /
+                        static_cast<UINT64>(ncTierWeightMilli);
+                    if (scaledThreshold < 1)
+                        scaledThreshold = 1;
+                    else if (scaledThreshold > UINT16_MAX)
+                        scaledThreshold = UINT16_MAX;
+                    callCountThreshold = static_cast<CallCount>(scaledThreshold);
+
+                    if (NCProfileConfig::TraceEnabled())
+                    {
+                        char typeName[1024];
+                        if (!NCProfileConfig::GetCanonicalTypeName(methodDesc, typeName, sizeof(typeName)))
+                            typeName[0] = '\0';
+                        NCProfileConfig::Trace("tier threshold type=%s weightMilli=%d base=%u effective=%u\n",
+                                               typeName,
+                                               ncTierWeightMilli,
+                                               static_cast<unsigned>(baseThreshold),
+                                               static_cast<unsigned>(callCountThreshold));
+                    }
+                }
             }
 
             NewHolder<CallCountingInfo> callCountingInfoHolder = new CallCountingInfo(activeCodeVersion, callCountThreshold);

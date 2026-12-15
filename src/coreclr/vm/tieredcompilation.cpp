@@ -12,6 +12,7 @@
 #include "log.h"
 #include "threadsuspend.h"
 #include "tieredcompilation.h"
+#include "ncprofileconfig.h"
 #include "minipal/time.h"
 
 // TieredCompilationManager determines which methods should be recompiled and
@@ -326,10 +327,30 @@ void TieredCompilationManager::AsyncPromoteToTier1(
     // Insert the method into the optimization queue and trigger a thread to service
     // the queue if needed.
     SListElem<NativeCodeVersion>* pMethodListItem = new SListElem<NativeCodeVersion>(t1NativeCodeVersion);
+    bool ncPriority = false;
+    if (NCProfileConfig::HasTieringWeights())
+    {
+        int ncTierWeightMilli = NCProfileConfig::GetTieringWeightMilli(pMethodDesc);
+        ncPriority = (ncTierWeightMilli > 1000);
+        if (NCProfileConfig::TraceEnabled() && ncTierWeightMilli != 1000)
+        {
+            char typeName[1024];
+            if (!NCProfileConfig::GetCanonicalTypeName(pMethodDesc, typeName, sizeof(typeName)))
+                typeName[0] = '\0';
+            NCProfileConfig::Trace("promote queue type=%s weightMilli=%d priority=%d nextTier=%d\n",
+                                   typeName,
+                                   ncTierWeightMilli,
+                                   ncPriority ? 1 : 0,
+                                   static_cast<int>(nextTier));
+        }
+    }
     {
         LockHolder tieredCompilationLockHolder;
 
-        m_methodsToOptimize.InsertTail(pMethodListItem);
+        if (ncPriority)
+            m_priorityMethodsToOptimize.InsertTail(pMethodListItem);
+        else
+            m_methodsToOptimize.InsertTail(pMethodListItem);
         ++m_countOfMethodsToOptimize;
 
         LOG((LF_TIEREDCOMPILATION, LL_INFO10000, "TieredCompilationManager::AsyncPromoteToTier1 Method=0x%pM (%s::%s), code version id=0x%x queued\n",
@@ -1031,7 +1052,11 @@ NativeCodeVersion TieredCompilationManager::GetNextMethodToOptimize()
 
     _ASSERTE(IsLockOwnedByCurrentThread());
 
-    SListElem<NativeCodeVersion>* pElem = m_methodsToOptimize.RemoveHead();
+    SListElem<NativeCodeVersion>* pElem = m_priorityMethodsToOptimize.RemoveHead();
+    if (pElem == NULL)
+    {
+        pElem = m_methodsToOptimize.RemoveHead();
+    }
     if (pElem != NULL)
     {
         NativeCodeVersion nativeCodeVersion = pElem->GetValue();
