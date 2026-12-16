@@ -138,8 +138,12 @@ priority, OSR/JIT weight lookups, and malformed-entry details to stderr.
 Static JIT hints are read from an optional `nacre-jit.json` in the same directory (enabled by default,
 disable with `NC_STATIC_OPT=0`). It supports per-type/per-method `tier1` (skip Tier0 and compile
 optimized on first JIT), `inlineBoost` (multiply inline size limit and profitability), `blocks`
-(static basic-block weights injected as fallback PGO profile) and `devirt` (guarded-devirtualization
-likely class per IL offset). See
+(static basic-block weights injected as fallback PGO profile), `devirt` (guarded-devirtualization
+likely class per IL offset) and `precompile` (methods prepared in the background after loader
+injection). After injection hooks/code rewrites are installed, the loader calls
+`System.Runtime.CompilerServices.NcRuntime.NotifyLoaderReady()`; a background thread resolves
+`Type:Method` keys and calls `RuntimeHelpers.PrepareMethod` without executing methods or triggering
+static constructors (`WaitForPrecompile(ms)` is available to wait for completion). See
 [docs/design/nacre-static-prestart-optimizations.md](docs/design/nacre-static-prestart-optimizations.md)
 for the schema, implementation locations, test results and planned extensions.
 

@@ -16611,6 +16611,14 @@ namespace System.Threading.Tasks.Sources
         Canceled = 3,
     }
 }
+namespace System.Runtime.CompilerServices
+{
+    public static partial class NcRuntime
+    {
+        public static void NotifyLoaderReady() { }
+        public static bool WaitForPrecompile(int millisecondsTimeout) { throw null; }
+    }
+}
 #if !BUILDING_CORELIB_REFERENCE
 namespace System
 {

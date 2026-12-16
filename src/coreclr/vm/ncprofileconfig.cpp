@@ -5,6 +5,7 @@
 #include "method.hpp"
 #include "hostinformation.h"
 #include "ncprofileconfig.h"
+#include "ncruntimeconfig_qcall.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -73,6 +74,7 @@ namespace
         char* name;
         bool hasTier1;
         bool tier1;
+        bool precompile;
         bool hasInlineBoost;
         int inlineBoostMilli;
         NCBlockHint* blocks;
@@ -98,6 +100,8 @@ namespace
     WeightTable s_pgoTable;
     JitTypeHintTable s_jitTypeHints;
     JitMethodHintTable s_jitMethodHints;
+    const char** s_precompileMethodKeys = nullptr;
+    size_t s_precompileMethodKeyCount = 0;
     bool s_initialized = false;
     bool s_traceEnabled = false;
     bool s_disableTieringDelay = false;
@@ -643,6 +647,20 @@ namespace
             int inlineBoostMilli = kDefaultWeightMilli;
             ParseJitCommonFields(it->value, fileLabel, key, &hasTier1, &tier1, &hasInlineBoost, &inlineBoostMilli);
 
+            bool precompile = false;
+            const rapidjson::Value* precompileValue = it->value.IsObject() ? FindMemberValue(it->value, "precompile") : nullptr;
+            if (precompileValue != nullptr)
+            {
+                if (precompileValue->IsBool())
+                {
+                    precompile = precompileValue->GetBool();
+                }
+                else
+                {
+                    fprintf(stderr, "NacreCraft.Runtime: %s: '%s'.precompile must be a boolean\n", fileLabel, key);
+                }
+            }
+
             NCBlockHint* blocks = nullptr;
             size_t blockCount = 0;
             NCDevirtHint* devirt = nullptr;
@@ -813,7 +831,7 @@ namespace
                 }
             }
 
-            if (!hasTier1 && !hasInlineBoost && blockCount == 0 && devirtCount == 0)
+            if (!hasTier1 && !hasInlineBoost && !precompile && blockCount == 0 && devirtCount == 0)
                 continue;
 
             char* nameCopy = DuplicateString(key, it->name.GetStringLength());
@@ -830,6 +848,7 @@ namespace
             entry.name = nameCopy;
             entry.hasTier1 = hasTier1;
             entry.tier1 = tier1;
+            entry.precompile = precompile;
             entry.hasInlineBoost = hasInlineBoost;
             entry.inlineBoostMilli = inlineBoostMilli;
             entry.blocks = blocks;
@@ -843,6 +862,28 @@ namespace
         SortAndDedupMethodHints(entries, &count);
         s_jitMethodHints.entries = entries;
         s_jitMethodHints.count = count;
+
+        size_t precompileCount = 0;
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (entries[i].precompile && entries[i].name != nullptr)
+                ++precompileCount;
+        }
+        if (precompileCount > 0)
+        {
+            const char** keys = static_cast<const char**>(malloc(sizeof(const char*) * precompileCount));
+            if (keys != nullptr)
+            {
+                size_t keyIndex = 0;
+                for (size_t i = 0; i < count; ++i)
+                {
+                    if (entries[i].precompile && entries[i].name != nullptr)
+                        keys[keyIndex++] = entries[i].name;
+                }
+                s_precompileMethodKeys = keys;
+                s_precompileMethodKeyCount = keyIndex;
+            }
+        }
     }
 
     void ParseJitHintsFile(const SString& path)
@@ -945,11 +986,12 @@ void NCProfileConfig::Initialize()
         Trace("static JIT optimizations disabled (NC_STATIC_OPT=0)\n");
     }
 
-    Trace("loaded tiering=%u entries pgo=%u entries jitTypes=%u jitMethods=%u disableTieringDelay=%d staticOpt=%d\n",
+    Trace("loaded tiering=%u entries pgo=%u entries jitTypes=%u jitMethods=%u precompile=%u disableTieringDelay=%d staticOpt=%d\n",
           static_cast<unsigned>(s_tieringTable.count),
           static_cast<unsigned>(s_pgoTable.count),
           static_cast<unsigned>(s_jitTypeHints.count),
           static_cast<unsigned>(s_jitMethodHints.count),
+          static_cast<unsigned>(s_precompileMethodKeyCount),
           s_disableTieringDelay ? 1 : 0,
           s_staticOptEnabled ? 1 : 0);
 }
@@ -1189,6 +1231,18 @@ int NCProfileConfig::LookupInlineBoostMilliForKey(const char* methodOrTypeKey)
     return 0;
 }
 
+size_t NCProfileConfig::GetPrecompileMethodCount()
+{
+    return s_staticOptEnabled ? s_precompileMethodKeyCount : 0;
+}
+
+const char* NCProfileConfig::GetPrecompileMethodKey(size_t index)
+{
+    if (!s_staticOptEnabled || index >= s_precompileMethodKeyCount || s_precompileMethodKeys == nullptr)
+        return nullptr;
+    return s_precompileMethodKeys[index];
+}
+
 bool NCProfileConfig::GetStaticPgoHints(MethodDesc* pMethodDesc,
                                         const NCBlockHint** ppBlockHints,
                                         size_t* pBlockHintCount,
@@ -1263,4 +1317,34 @@ void NCProfileConfig::Trace(const char* format, ...)
     vfprintf(stderr, format, args);
     va_end(args);
     fflush(stderr);
+}
+
+extern "C" INT32 QCALLTYPE NcRuntimeConfig_GetPrecompileMethodCount()
+{
+    QCALL_CONTRACT;
+    INT32 count = 0;
+    BEGIN_QCALL;
+    count = static_cast<INT32>(NCProfileConfig::GetPrecompileMethodCount());
+    END_QCALL;
+    return count;
+}
+
+extern "C" void QCALLTYPE NcRuntimeConfig_GetPrecompileMethodKey(INT32 index, QCall::StringHandleOnStack retKey)
+{
+    QCALL_CONTRACT;
+    BEGIN_QCALL;
+    const char* key = NCProfileConfig::GetPrecompileMethodKey(static_cast<size_t>(index));
+    if (key != nullptr)
+        retKey.Set(key);
+    END_QCALL;
+}
+
+extern "C" void QCALLTYPE NcRuntimeConfig_TracePrecompile(INT32 prepared, INT32 total)
+{
+    QCALL_CONTRACT;
+    const bool traceEnabled = NCProfileConfig::TraceEnabled();
+    BEGIN_QCALL;
+    END_QCALL;
+    if (traceEnabled)
+        NCProfileConfig::Trace("managed precompile complete prepared=%d/%d\n", prepared, total);
 }

@@ -20,7 +20,7 @@ NacreCraft 客户端通常运行时间短、频繁开关，而服务端长期运
 | Tier 升级时机 | `nacre-tiering.json`：按类型调整 call-count 阈值、初始 delay、优先队列、OSR 计数 | `callcounting.cpp`、`codeversion.cpp`、`tieredcompilation.cpp`、`jit/patchpoint.cpp` | 已实现（早期提交） |
 | PGO 影响力 | `nacre-pgo.json`：按类型缩放 JIT profile 对内联决策的影响 | `inlinepolicy.cpp`（`ExtendedDefaultPolicy::DetermineMultiplier`） | 已实现（早期提交） |
 | JIT 静态优化提示 | `nacre-jit.json`：`tier1`、`inlineBoost`、`blocks`、`devirt` | `method.cpp`、`pgo.cpp`、`inlinepolicy.cpp`、`compiler.cpp`、`importercalls.cpp` | 本次实现 |
-| 热点方法预编译 | 注入完成后后台 `PrepareMethod`/Tier1 编译列表 | `vm/prestub.cpp`、`vm/tieredcompilation.cpp`、`RuntimeHelpers.PrepareMethod` | 规划中 |
+| 热点方法预编译 | `nacre-jit.json` 的 `precompile` + `NcRuntime.NotifyLoaderReady()` 后台 `PrepareMethod` | `vm/ncprofileconfig.cpp`、`vm/qcallentrypoints.cpp`、CoreLib `NcRuntime.cs` | 本次实现 |
 | GC 角色预设 | `client`/`server` 固定 GC 配置（Server GC、gen0、并发、heap 数等） | `gc/gcconfig.cpp`、`vm/gcenv.ee.cpp` | 规划中 |
 | ThreadPool 预设 | 启动时固定最小 worker 数，弱化 hill-climbing 迟滞 | CoreLib `System.Threading.ThreadPool` + VM qcall/配置 | 规划中 |
 | 异步链式加载 | 启动时后台扫描依赖并只加载程序集/类型，不执行不 JIT | loader/VM 加载路径（必须与注入器协调） | 规划中 |
@@ -228,22 +228,51 @@ NacreCraft 客户端通常运行时间短、频繁开关，而服务端长期运
   - Linux（IL CoreLib）：默认开启约 26 ms，`NC_STATIC_OPT=0` 约 66 ms（约 2.5x）。
 - 回归：已有栈溢出测试（重复溢出、GC、catch 返回值、反射 TIE）在 Windows 与 Linux 上均再次通过。
 
-## 规划中（本次未实现）
+## 注入完成后的热点方法预编译（本次实现）
 
-### 1. 注入完成后的热点方法预编译
+配置与 API：
+- `nacre-jit.json` 的 `methods` 条目增加 `"precompile": true`（可与其他提示字段共存）。
+- 触发 API：`System.Runtime.CompilerServices.NcRuntime.NotifyLoaderReady()`（已在
+  `System.Runtime/ref/System.Runtime.cs` 增加公开 API 声明；正在执行时重复调用会被忽略）；可选
+  `NcRuntime.WaitForPrecompile(int millisecondsTimeout)` 用于等待后台完成。
+- 仅当 `NC_STATIC_OPT` 开启且配置有效时生效；关闭时预编译键数量为 0，调用为空操作。
 
-- 现状：首次调用时才 JIT，产生首次使用卡顿；Tier1-first 虽然直接优化，但仍是同步首次调用 JIT。
-- 计划改动：
-  - 扩展配置（例如 `nacre-jit.json` 增加 `precompile` 方法列表）并由 loader 注入完成后通过
-    managed startup hook / qcall 触发；
-  - 后台线程遍历列表，使用 `MethodDesc::PrepareCode`（或公开的
-    `RuntimeHelpers.PrepareMethod`）提前编译并发布代码入口；
-  - 可配合 `tier1` 或普通 tier 编译。
-- 约束：必须在 loader 注入钩子/代码改写安装完成后才允许触发 JIT；编译只生成代码，不执行方法；
-  需限制编译数量和后台优先级。
-- 预期效果：消除首帧/首包/首次 tick 的同步 JIT 尖峰；服务端和客户端都能直接受益。
+执行流程：
+- `NcRuntime.NotifyLoaderReady()` 通过 QCall
+  `NcRuntimeConfig_GetPrecompileMethodCount` / `NcRuntimeConfig_GetPrecompileMethodKey` 从 VM 取出
+  `Type:Method` 列表；
+- 后台线程（`Thread`，`IsBackground = true`）扫描当前 `AppDomain` 已加载程序集，使用
+  `Assembly.GetType(typeName, false, false)` 解析类型，`Type.GetMethods` 按元数据方法名匹配，
+  对每个非泛型定义方法调用 `RuntimeHelpers.PrepareMethod(method.MethodHandle)`；
+- 解析/编译失败逐条吞掉；不执行方法体、不调用构造函数、不触发静态构造函数；`prepared` 只在
+  `PrepareMethod` 成功返回后累加；
+- 结束时通过 QCall `NcRuntimeConfig_TracePrecompile` 在 `NC_PROFILE_TRACE=1` 下输出
+  `NCPROF: managed precompile complete prepared=N/M`。
+- 必须在 loader 注入钩子/代码改写完成后调用；提前调用会让目标方法在原位 JIT 并错过注入窗口。
 
-### 2. GC 角色预设
+改动位置：
+- `src/coreclr/vm/ncprofileconfig.cpp/.h`：解析 `precompile`，维护预编译键列表；
+- `src/coreclr/vm/ncruntimeconfig_qcall.h` + `ncprofileconfig.cpp` + `qcallentrypoints.cpp`：
+  新增 3 个 QCall；
+- `src/coreclr/System.Private.CoreLib/src/System/Runtime/CompilerServices/NcRuntime.cs`：后台解析与
+  `PrepareMethod` 流程；
+- `src/coreclr/System.Private.CoreLib/System.Private.CoreLib.csproj`：加入新源文件；
+- `src/libraries/System.Runtime/ref/System.Runtime.cs`：公开 API 参考声明（也避免 CoreLib 预剪裁
+  移除该类型）。
+
+验证（`E:\nc-opt-test`，`PrecompileTarget.Heavy` 约 350 字节 IL，显式静态构造函数写入
+`PrecompileProbe.CctorRan`）：
+- 默认开启：trace `loaded ... jitMethods=3 precompile=1 ... staticOpt=1`；后台 trace
+  `managed precompile complete prepared=1/1`；`precompile-wait=True`；
+  `precompile-cctor-before=0`；随后调用 `PrecompileTarget.Heavy` 后 `cctor-after=1`；首次调用
+  耗时约 0.11~0.13 ms。
+- `NC_STATIC_OPT=0`：无 `managed precompile` trace、`precompile=0`；
+  `precompile-cctor-before=0`；首次调用（未预编译）耗时约 0.15~0.20 ms（该微基准方法较小，
+  耗时差异有限，主要证据为 `prepared=1/1` trace、`precompile-wait=True` 与 cctor 未提前触发）。
+
+## 规划中（尚未实现）
+
+### 1. GC 角色预设
 
 - 改动点：`src/coreclr/gc/gcconfig.cpp` `GCConfig::Initialize()` 通过
   `GCToEEInterface::GetBooleanConfigValue/GetIntConfigValue` 获取配置；可在
@@ -255,14 +284,14 @@ NacreCraft 客户端通常运行时间短、频繁开关，而服务端长期运
 - 效果：客户端固定低暂停预算、服务端固定 Server GC/DATAS/亲和性配置，减少运行中 GC 适应过程；
   参数必须在 GC 初始化前读取。
 
-### 3. ThreadPool 静态预设
+### 2. ThreadPool 静态预设
 
 - 改动点：CoreLib `System.Private.CoreLib` 的 `System.Threading.ThreadPool` 读取启动预设并设置
   最小 worker 数/hill-climbing 参数；VM 通过 qcall 或启动配置暴露 JSON 中的值。需要同时
   重新构建并替换 `System.Private.CoreLib.dll`。
 - 效果：避免登录/区块加载突发时线程注入按时间逐个进行导致的延迟，代价是常驻线程和内存增加。
 
-### 4. 异步链式加载（loader 预加载）
+### 3. 异步链式加载（loader 预加载）
 
 - 改动点：在 loader/assembly load 层或启动钩子中，按 `nacre-jit.json` 配置的类型/程序集种子，
   后台调用同 ALC 的 `Assembly.Load` 与类型加载路径，提前完成程序集映射与 TypeHandle 建立。
@@ -272,7 +301,7 @@ NacreCraft 客户端通常运行时间短、频繁开关，而服务端长期运
   必须先与注入器确认可安全预载的 API 和时机。
 - 效果：降低首次触碰类型时的同步加载 I/O 与 loader 锁等待；冷启动收益大于热重启。
 
-### 5. 构建期 R2R + 静态 PGO
+### 4. 构建期 R2R + 静态 PGO
 
 - 改动点：构建管线使用本仓库构建的 `crossgen2` 与 `dotnet-pgo` 生成 `.mibc` profile，对 NC
   程序集做 composite ReadyToRun；运行时通过 `ReadyToRunInfo` 加载 R2R 代码，`PgoManager` 可从

@@ -463,6 +463,7 @@ set(VM_HEADERS_WKS
     multicorejitimpl.h
     nativeeventsource.h
     ncprofileconfig.h
+    ncruntimeconfig_qcall.h
     olevariant.h
     pendingload.h
     profdetach.h

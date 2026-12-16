@@ -58,6 +58,10 @@ public:
                                   const NCDevirtHint** ppDevirtHints,
                                   size_t* pDevirtHintCount);
 
+    // Methods marked with "precompile": true in nacre-jit.json.
+    static size_t GetPrecompileMethodCount();
+    static const char* GetPrecompileMethodKey(size_t index);
+
     // Builds the canonical metadata type name. Allocation-free; safe under
     // GC_NOTRIGGER and inside CodeVersionManager locks.
     static bool GetCanonicalTypeName(MethodDesc* pMethodDesc, char* buffer, size_t bufferSize);
