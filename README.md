@@ -145,7 +145,7 @@ injection). After injection hooks/code rewrites are installed, the loader calls
 `Type:Method` keys and calls `RuntimeHelpers.PrepareMethod` without executing methods or triggering
 static constructors (`WaitForPrecompile(ms)` is available to wait for completion). See
 [docs/design/nacre-static-prestart-optimizations.md](docs/design/nacre-static-prestart-optimizations.md)
-for the schema, implementation locations, test results and planned extensions.
+for the full configuration reference, implementation overview and integration notes.
 
 Limits: type-definition granularity only (no per-method, wildcard, or assembly matching); shared
 generic definitions share one weight; presence of any tiering weight `> 1.0` disables the initial
