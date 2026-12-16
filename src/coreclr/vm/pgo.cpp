@@ -7,6 +7,7 @@
 #include "versionresilienthashcode.h"
 #include "typestring.h"
 #include "pgo_formatprocessing.h"
+#include "ncprofileconfig.h"
 
 #ifdef FEATURE_PGO
 
@@ -806,10 +807,153 @@ HRESULT PgoManager::allocPgoInstrumentationBySchemaInstance(MethodDesc* pMD,
 }
 
 #ifndef DACCESS_COMPILE
+static HRESULT GetNcStaticPgoHints(MethodDesc* pMD,
+                                   BYTE** ppAllocatedData,
+                                   ICorJitInfo::PgoInstrumentationSchema** ppSchema,
+                                   UINT32* pCountSchemaItems,
+                                   BYTE** ppInstrumentationData,
+                                   ICorJitInfo::PgoSource* pPgoSource)
+{
+    const NCBlockHint* blockHints = nullptr;
+    size_t blockCount = 0;
+    const NCDevirtHint* devirtHints = nullptr;
+    size_t devirtCount = 0;
+    if (!NCProfileConfig::GetStaticPgoHints(pMD, &blockHints, &blockCount, &devirtHints, &devirtCount))
+        return E_NOTIMPL;
+
+    struct ResolvedDevirtHint
+    {
+        int ilOffset;
+        int likelihood;
+        INT_PTR handle;
+    };
+
+    ResolvedDevirtHint* resolved = nullptr;
+    size_t resolvedCount = 0;
+    if (devirtCount > 0)
+    {
+        resolved = static_cast<ResolvedDevirtHint*>(malloc(sizeof(ResolvedDevirtHint) * devirtCount));
+        if (resolved == nullptr)
+            return E_NOTIMPL;
+
+        static thread_local bool t_ncResolvingType = false;
+        for (size_t i = 0; i < devirtCount; ++i)
+        {
+            const NCDevirtHint& hint = devirtHints[i];
+            if (hint.typeName == nullptr || !g_fEEStarted || t_ncResolvingType)
+                continue;
+
+            INT_PTR handle = 0;
+            struct NcResolveScope
+            {
+                bool& Flag;
+                NcResolveScope(bool& flag) : Flag(flag)
+                {
+                    Flag = true;
+                }
+                ~NcResolveScope()
+                {
+                    Flag = false;
+                }
+            };
+
+            EX_TRY
+            {
+                NcResolveScope resolveScope(t_ncResolvingType);
+                StackSString typeName(SString::Utf8, hint.typeName);
+                TypeHandle th = TypeName::GetTypeFromAsmQualifiedName(typeName.GetUnicode());
+                if (!th.IsNull())
+                    handle = reinterpret_cast<INT_PTR>(th.AsPtr());
+            }
+            EX_CATCH
+            {
+                handle = 0;
+            }
+            EX_END_CATCH
+
+            if (handle == 0)
+                continue;
+
+            resolved[resolvedCount].ilOffset = hint.ilOffset;
+            resolved[resolvedCount].likelihood = hint.likelihood;
+            resolved[resolvedCount].handle = handle;
+            ++resolvedCount;
+        }
+    }
+
+    size_t totalCount = blockCount + resolvedCount;
+    if (totalCount == 0)
+    {
+        free(resolved);
+        return E_NOTIMPL;
+    }
+
+    size_t schemaBytes = AlignUp(sizeof(ICorJitInfo::PgoInstrumentationSchema) * totalCount, sizeof(size_t));
+    size_t blockDataBytes = blockCount * sizeof(uint32_t);
+    size_t devirtDataOffset = AlignUp(blockDataBytes, sizeof(INT_PTR));
+    size_t totalDataBytes = devirtDataOffset + resolvedCount * sizeof(INT_PTR);
+    size_t totalBytes = schemaBytes + AlignUp(totalDataBytes, sizeof(size_t));
+
+    BYTE* buffer = new BYTE[totalBytes];
+    memset(buffer, 0, totalBytes);
+
+    ICorJitInfo::PgoInstrumentationSchema* schema =
+        reinterpret_cast<ICorJitInfo::PgoInstrumentationSchema*>(buffer);
+    BYTE* data = buffer + schemaBytes;
+
+    size_t schemaIndex = 0;
+    for (size_t i = 0; i < blockCount; ++i)
+    {
+        size_t offset = i * sizeof(uint32_t);
+        schema[schemaIndex].Offset = offset;
+        schema[schemaIndex].InstrumentationKind = ICorJitInfo::PgoInstrumentationKind::BasicBlockIntCount;
+        schema[schemaIndex].ILOffset = blockHints[i].ilOffset;
+        schema[schemaIndex].Count = 1;
+        schema[schemaIndex].Other = 0;
+        uint32_t weight = blockHints[i].weight;
+        memcpy(data + offset, &weight, sizeof(weight));
+        ++schemaIndex;
+    }
+
+    for (size_t i = 0; i < resolvedCount; ++i)
+    {
+        size_t offset = devirtDataOffset + i * sizeof(INT_PTR);
+        schema[schemaIndex].Offset = offset;
+        schema[schemaIndex].InstrumentationKind = ICorJitInfo::PgoInstrumentationKind::GetLikelyClass;
+        schema[schemaIndex].ILOffset = resolved[i].ilOffset;
+        schema[schemaIndex].Count = 1;
+        schema[schemaIndex].Other = resolved[i].likelihood;
+        INT_PTR handle = resolved[i].handle;
+        memcpy(data + offset, &handle, sizeof(handle));
+        ++schemaIndex;
+    }
+
+    *ppAllocatedData = buffer;
+    *ppSchema = schema;
+    *pCountSchemaItems = static_cast<UINT32>(totalCount);
+    *ppInstrumentationData = data;
+    *pPgoSource = ICorJitInfo::PgoSource::Text;
+
+    if (NCProfileConfig::TraceEnabled())
+    {
+        char methodName[1280];
+        if (!NCProfileConfig::GetCanonicalMethodName(pMD, methodName, sizeof(methodName)))
+            methodName[0] = '\0';
+        NCProfileConfig::Trace("static pgo hints method=%s blocks=%u devirt=%u\n",
+                               methodName,
+                               static_cast<unsigned>(blockCount),
+                               static_cast<unsigned>(resolvedCount));
+    }
+
+    free(resolved);
+    return S_OK;
+}
+
 HRESULT PgoManager::getPgoInstrumentationResults(MethodDesc* pMD, BYTE** pAllocatedData, ICorJitInfo::PgoInstrumentationSchema** ppSchema, UINT32 *pCountSchemaItems, BYTE**pInstrumentationData, ICorJitInfo::PgoSource *pPgoSource)
 {
     // Initialize our out params
     *pAllocatedData = NULL;
+    *ppSchema = NULL;
     *pInstrumentationData = NULL;
     *pCountSchemaItems = 0;
     *pPgoSource = ICorJitInfo::PgoSource::Unknown;
@@ -841,6 +985,12 @@ HRESULT PgoManager::getPgoInstrumentationResults(MethodDesc* pMD, BYTE** pAlloca
         {
             hr = mgr->getPgoInstrumentationResultsInstance(pMD, pAllocatedData, ppSchema, pCountSchemaItems, pInstrumentationData, pPgoSource);
         }
+    }
+
+    // Fall back to startup JSON hints when no dynamic or R2R profile data is available.
+    if (FAILED(hr))
+    {
+        hr = GetNcStaticPgoHints(pMD, pAllocatedData, ppSchema, pCountSchemaItems, pInstrumentationData, pPgoSource);
     }
 
     return hr;

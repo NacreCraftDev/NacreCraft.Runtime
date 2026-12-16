@@ -135,6 +135,14 @@ PGO weights (`nacre-pgo.json`, range `0.05`-`16.0`, default `1.0`):
 Set `NC_PROFILE_TRACE=1` to print startup config loading, matched tiering weights/thresholds, queue
 priority, OSR/JIT weight lookups, and malformed-entry details to stderr.
 
+Static JIT hints are read from an optional `nacre-jit.json` in the same directory (enabled by default,
+disable with `NC_STATIC_OPT=0`). It supports per-type/per-method `tier1` (skip Tier0 and compile
+optimized on first JIT), `inlineBoost` (multiply inline size limit and profitability), `blocks`
+(static basic-block weights injected as fallback PGO profile) and `devirt` (guarded-devirtualization
+likely class per IL offset). See
+[docs/design/nacre-static-prestart-optimizations.md](docs/design/nacre-static-prestart-optimizations.md)
+for the schema, implementation locations, test results and planned extensions.
+
 Limits: type-definition granularity only (no per-method, wildcard, or assembly matching); shared
 generic definitions share one weight; presence of any tiering weight `> 1.0` disables the initial
 call-counting delay process-wide; the config files are read once at startup and not reloaded; custom

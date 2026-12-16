@@ -15,6 +15,7 @@ namespace
     {
         static const char kPgoPrefix[] = "NcPgoWeight:";
         static const char kTierPrefix[] = "NcTierWeight:";
+        static const char kInlineBoostPrefix[] = "NcInlineBoost:";
         int weightMilli = 0;
 
         if (strncmp(name, kPgoPrefix, sizeof(kPgoPrefix) - 1) == 0)
@@ -24,6 +25,10 @@ namespace
         else if (strncmp(name, kTierPrefix, sizeof(kTierPrefix) - 1) == 0)
         {
             weightMilli = NCProfileConfig::LookupTieringWeightMilli(name + sizeof(kTierPrefix) - 1);
+        }
+        else if (strncmp(name, kInlineBoostPrefix, sizeof(kInlineBoostPrefix) - 1) == 0)
+        {
+            weightMilli = NCProfileConfig::LookupInlineBoostMilliForKey(name + sizeof(kInlineBoostPrefix) - 1);
         }
         else
         {
@@ -64,6 +69,8 @@ int JitHost::getIntConfigValue(const char* name, int defaultValue)
         return NCProfileConfig::HasTieringWeights() ? 1 : 0;
     if (strcmp(name, "NcProfileTrace") == 0)
         return NCProfileConfig::TraceEnabled() ? 1 : 0;
+    if (strcmp(name, "NcJitHintsEnabled") == 0)
+        return NCProfileConfig::HasStaticJitHints() ? 1 : 0;
 
     StackSString str;
     SString(SString::Utf8Literal, name).ConvertToUnicode(str);

@@ -8,6 +8,19 @@
 
 class MethodDesc;
 
+struct NCBlockHint
+{
+    int ilOffset;
+    unsigned int weight;
+};
+
+struct NCDevirtHint
+{
+    int ilOffset;
+    int likelihood;
+    const char* typeName;
+};
+
 // NacreCraft startup profile configuration.
 //
 // Reads optional <app base>/nacre-tiering.json and <app base>/nacre-pgo.json
@@ -33,9 +46,22 @@ public:
     static int LookupTieringWeightMilli(const char* typeName);
     static int LookupPgoWeightMilli(const char* typeName);
 
+    // Static JIT hints from nacre-jit.json (master switch: NC_STATIC_OPT, enabled by default).
+    static bool StaticOptimizationsEnabled();
+    static bool HasStaticJitHints();
+    static bool IsTier1First(MethodDesc* pMethodDesc);
+    static int GetInlineBoostMilli(MethodDesc* pMethodDesc);
+    static int LookupInlineBoostMilliForKey(const char* methodOrTypeKey);
+    static bool GetStaticPgoHints(MethodDesc* pMethodDesc,
+                                  const NCBlockHint** ppBlockHints,
+                                  size_t* pBlockHintCount,
+                                  const NCDevirtHint** ppDevirtHints,
+                                  size_t* pDevirtHintCount);
+
     // Builds the canonical metadata type name. Allocation-free; safe under
     // GC_NOTRIGGER and inside CodeVersionManager locks.
     static bool GetCanonicalTypeName(MethodDesc* pMethodDesc, char* buffer, size_t bufferSize);
+    static bool GetCanonicalMethodName(MethodDesc* pMethodDesc, char* buffer, size_t bufferSize);
 
     static void Trace(const char* format, ...);
 };

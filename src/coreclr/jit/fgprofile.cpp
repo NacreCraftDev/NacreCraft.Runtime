@@ -322,12 +322,20 @@ bool Compiler::fgGetProfileWeightForBasicBlock(IL_OFFSET offset, weight_t* weigh
         if (fgPgoSchema[i].InstrumentationKind == ICorJitInfo::PgoInstrumentationKind::BasicBlockIntCount)
         {
             *weightWB = (weight_t) * (uint32_t*)(fgPgoData + fgPgoSchema[i].Offset);
+            if (JitConfig.NcProfileTrace() != 0 && fgPgoSource == ICorJitInfo::PgoSource::Text)
+            {
+                printf("NCPROF: jit block weight ilOffset=%d weight=%g\n", (int)offset, (double)*weightWB);
+            }
             return true;
         }
 
         if (fgPgoSchema[i].InstrumentationKind == ICorJitInfo::PgoInstrumentationKind::BasicBlockLongCount)
         {
             *weightWB = (weight_t) * (uint64_t*)(fgPgoData + fgPgoSchema[i].Offset);
+            if (JitConfig.NcProfileTrace() != 0 && fgPgoSource == ICorJitInfo::PgoSource::Text)
+            {
+                printf("NCPROF: jit block weight ilOffset=%d weight=%g\n", (int)offset, (double)*weightWB);
+            }
             return true;
         }
     }

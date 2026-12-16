@@ -761,6 +761,7 @@ RELEASE_CONFIG_INTEGER(JitDisablePGO, "JitDisablePGO", 0)     // Ignore PGO data
 // NacreCraft startup profile weights. The runtime host answers these keys; other hosts return the defaults.
 RELEASE_CONFIG_INTEGER(NcPgoWeightsEnabled, "NcPgoWeightsEnabled", 0)
 RELEASE_CONFIG_INTEGER(NcTierWeightsEnabled, "NcTierWeightsEnabled", 0)
+RELEASE_CONFIG_INTEGER(NcJitHintsEnabled, "NcJitHintsEnabled", 0)
 RELEASE_CONFIG_INTEGER(NcProfileTrace, "NcProfileTrace", 0)
 
 

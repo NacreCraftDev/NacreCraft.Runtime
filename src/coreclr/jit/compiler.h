@@ -6458,6 +6458,8 @@ public:
     // NacreCraft per-type weights in thousandths (1000 = default / no change).
     int                                    compNcPgoWeightMilli = 1000;
     int                                    compNcTierWeightMilli = 1000;
+    int                                    compNcInlineBoostMilli = 1000;
+    bool                                   compNcInlineHintMatched = false;
 
 #ifdef DEBUG
     bool                                   fgPgoDeferredInconsistency;

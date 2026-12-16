@@ -30,6 +30,7 @@
 #include "fieldmarshaler.h"
 #include "versionresilienthashcode.h"
 #include "typehashingalgorithms.h"
+#include "ncprofileconfig.h"
 
 #ifdef FEATURE_COMINTEROP
 #include "comcallablewrapper.h"
@@ -2929,6 +2930,15 @@ bool MethodDesc::DetermineAndSetIsEligibleForTieredCompilation()
     // to reduce the amount of flags checked for each MethodDesc
     _ASSERTE(DetermineIsEligibleForTieredCompilationInvariantForAllMethodsInChunk());
 
+    const bool ncTier1First = NCProfileConfig::IsTier1First(this);
+    if (ncTier1First && NCProfileConfig::TraceEnabled())
+    {
+        char methodName[1024];
+        if (!NCProfileConfig::GetCanonicalMethodName(this, methodName, sizeof(methodName)))
+            methodName[0] = '\0';
+        NCProfileConfig::Trace("tier1-first method=%s\n", methodName);
+    }
+
     // Keep in-sync with MethodTableBuilder::NeedsNativeCodeSlot(bmtMDMethod * pMDMethod)
     // to ensure native slots are available where needed.
     if (
@@ -2943,7 +2953,10 @@ bool MethodDesc::DetermineAndSetIsEligibleForTieredCompilation()
         !IsJitOptimizationLevelRequested() &&
 
         // Tiering the async thunk methods doesn't make sense
-        !IsAsyncThunkMethod()
+        !IsAsyncThunkMethod() &&
+
+        // NacreCraft static hint: compile directly at the optimized tier, no Tier0/call counting.
+        !ncTier1First
         )
     {
         InterlockedUpdateFlags3(enum_flag3_IsEligibleForTieredCompilation, TRUE);

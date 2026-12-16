@@ -36,7 +36,14 @@ namespace
     const int kTierMaxMilli = 100000;  // 100.0x
     const int kPgoMinMilli = 50;       // 0.05x
     const int kPgoMaxMilli = 16000;    // 16.0x
+    const int kInlineBoostMinMilli = 250;    // 0.25x
+    const int kInlineBoostMaxMilli = 16000;  // 16.0x
     const size_t kMaxTypeNameLength = 1024;
+    const size_t kMaxTypeHints = 16384;
+    const size_t kMaxMethodHints = 32768;
+    const size_t kMaxBlockHintsPerMethod = 512;
+    const size_t kMaxDevirtHintsPerMethod = 32;
+    const size_t kMaxDevirtTypeNameLength = 512;
 
     struct WeightEntry
     {
@@ -51,11 +58,50 @@ namespace
         size_t count = 0;
     };
 
+    struct JitTypeHintEntry
+    {
+        char* name;
+        bool hasTier1;
+        bool tier1;
+        bool hasInlineBoost;
+        int inlineBoostMilli;
+        int order;
+    };
+
+    struct JitMethodHintEntry
+    {
+        char* name;
+        bool hasTier1;
+        bool tier1;
+        bool hasInlineBoost;
+        int inlineBoostMilli;
+        NCBlockHint* blocks;
+        size_t blockCount;
+        NCDevirtHint* devirt;
+        size_t devirtCount;
+        int order;
+    };
+
+    struct JitTypeHintTable
+    {
+        JitTypeHintEntry* entries = nullptr;
+        size_t count = 0;
+    };
+
+    struct JitMethodHintTable
+    {
+        JitMethodHintEntry* entries = nullptr;
+        size_t count = 0;
+    };
+
     WeightTable s_tieringTable;
     WeightTable s_pgoTable;
+    JitTypeHintTable s_jitTypeHints;
+    JitMethodHintTable s_jitMethodHints;
     bool s_initialized = false;
     bool s_traceEnabled = false;
     bool s_disableTieringDelay = false;
+    bool s_staticOptEnabled = true;
 
     int CompareWeightEntries(const void* a, const void* b)
     {
@@ -86,6 +132,75 @@ namespace
                 lo = mid + 1;
         }
         return 0;
+    }
+
+    int CompareJitTypeEntries(const void* a, const void* b)
+    {
+        const JitTypeHintEntry* ea = static_cast<const JitTypeHintEntry*>(a);
+        const JitTypeHintEntry* eb = static_cast<const JitTypeHintEntry*>(b);
+        int cmp = strcmp(ea->name, eb->name);
+        if (cmp != 0)
+            return cmp;
+        return (ea->order < eb->order) ? -1 : (ea->order > eb->order) ? 1 : 0;
+    }
+
+    int CompareJitMethodEntries(const void* a, const void* b)
+    {
+        const JitMethodHintEntry* ea = static_cast<const JitMethodHintEntry*>(a);
+        const JitMethodHintEntry* eb = static_cast<const JitMethodHintEntry*>(b);
+        int cmp = strcmp(ea->name, eb->name);
+        if (cmp != 0)
+            return cmp;
+        return (ea->order < eb->order) ? -1 : (ea->order > eb->order) ? 1 : 0;
+    }
+
+    int CompareBlockHints(const void* a, const void* b)
+    {
+        const NCBlockHint* ha = static_cast<const NCBlockHint*>(a);
+        const NCBlockHint* hb = static_cast<const NCBlockHint*>(b);
+        return (ha->ilOffset < hb->ilOffset) ? -1 : (ha->ilOffset > hb->ilOffset) ? 1 : 0;
+    }
+
+    const JitTypeHintEntry* LookupJitTypeEntry(const char* name)
+    {
+        if (s_jitTypeHints.count == 0 || name == nullptr)
+            return nullptr;
+
+        size_t lo = 0;
+        size_t hi = s_jitTypeHints.count;
+        while (lo < hi)
+        {
+            size_t mid = lo + (hi - lo) / 2;
+            int cmp = strcmp(name, s_jitTypeHints.entries[mid].name);
+            if (cmp == 0)
+                return &s_jitTypeHints.entries[mid];
+            if (cmp < 0)
+                hi = mid;
+            else
+                lo = mid + 1;
+        }
+        return nullptr;
+    }
+
+    const JitMethodHintEntry* LookupJitMethodEntry(const char* name)
+    {
+        if (s_jitMethodHints.count == 0 || name == nullptr)
+            return nullptr;
+
+        size_t lo = 0;
+        size_t hi = s_jitMethodHints.count;
+        while (lo < hi)
+        {
+            size_t mid = lo + (hi - lo) / 2;
+            int cmp = strcmp(name, s_jitMethodHints.entries[mid].name);
+            if (cmp == 0)
+                return &s_jitMethodHints.entries[mid];
+            if (cmp < 0)
+                hi = mid;
+            else
+                lo = mid + 1;
+        }
+        return nullptr;
     }
 
     char* ReadConfigFile(const SString& path, size_t* pSize)
@@ -271,6 +386,510 @@ namespace
 
         free(data);
     }
+
+    char* DuplicateString(const char* text, size_t length)
+    {
+        char* copy = static_cast<char*>(malloc(length + 1));
+        if (copy != nullptr)
+        {
+            memcpy(copy, text, length);
+            copy[length] = '\0';
+        }
+        return copy;
+    }
+
+    const rapidjson::Value* FindMemberValue(const rapidjson::Value& obj, const char* name)
+    {
+        auto it = obj.FindMember(name);
+        return (it != obj.MemberEnd()) ? &it->value : nullptr;
+    }
+
+    bool ParseNonNegativeInt(const char* text, int* pValue)
+    {
+        if (text == nullptr || text[0] == '\0' || pValue == nullptr)
+            return false;
+        char* end = nullptr;
+        long parsed = strtol(text, &end, 10);
+        if (end == text || *end != '\0' || parsed < 0 || parsed > 0x7fffffffL)
+            return false;
+        *pValue = static_cast<int>(parsed);
+        return true;
+    }
+
+    void ParseJitCommonFields(const rapidjson::Value& value,
+                              const char* fileLabel,
+                              const char* keyName,
+                              bool* pHasTier1,
+                              bool* pTier1,
+                              bool* pHasInlineBoost,
+                              int* pInlineBoostMilli)
+    {
+        *pHasTier1 = false;
+        *pTier1 = false;
+        *pHasInlineBoost = false;
+        *pInlineBoostMilli = kDefaultWeightMilli;
+
+        if (!value.IsObject())
+        {
+            fprintf(stderr, "NacreCraft.Runtime: %s: entry '%s' must be an object\n", fileLabel, keyName);
+            return;
+        }
+
+        const rapidjson::Value* tier1Value = FindMemberValue(value, "tier1");
+        if (tier1Value != nullptr)
+        {
+            if (tier1Value->IsBool())
+            {
+                *pHasTier1 = true;
+                *pTier1 = tier1Value->GetBool();
+            }
+            else
+            {
+                fprintf(stderr, "NacreCraft.Runtime: %s: '%s'.tier1 must be a boolean\n", fileLabel, keyName);
+            }
+        }
+
+        const rapidjson::Value* boostValue = FindMemberValue(value, "inlineBoost");
+        if (boostValue != nullptr)
+        {
+            if (boostValue->IsNumber())
+            {
+                double boost = boostValue->GetDouble();
+                if (boost > 0.0)
+                {
+                    const double minBoost = static_cast<double>(kInlineBoostMinMilli) / 1000.0;
+                    const double maxBoost = static_cast<double>(kInlineBoostMaxMilli) / 1000.0;
+                    if (boost < minBoost)
+                        boost = minBoost;
+                    if (boost > maxBoost)
+                        boost = maxBoost;
+                    int milli = static_cast<int>(boost * 1000.0 + 0.5);
+                    if (milli < kInlineBoostMinMilli)
+                        milli = kInlineBoostMinMilli;
+                    if (milli > kInlineBoostMaxMilli)
+                        milli = kInlineBoostMaxMilli;
+                    *pHasInlineBoost = true;
+                    *pInlineBoostMilli = milli;
+                }
+                else
+                {
+                    fprintf(stderr,
+                            "NacreCraft.Runtime: %s: ignoring non-positive '%s'.inlineBoost\n",
+                            fileLabel,
+                            keyName);
+                }
+            }
+            else
+            {
+                fprintf(stderr, "NacreCraft.Runtime: %s: '%s'.inlineBoost must be a number\n", fileLabel, keyName);
+            }
+        }
+    }
+
+    void FreeMethodHintContents(JitMethodHintEntry* entry)
+    {
+        if (entry == nullptr)
+            return;
+        free(entry->name);
+        free(entry->blocks);
+        if (entry->devirt != nullptr)
+        {
+            for (size_t i = 0; i < entry->devirtCount; ++i)
+                free(const_cast<char*>(entry->devirt[i].typeName));
+            free(entry->devirt);
+        }
+    }
+
+    void SortAndDedupTypeHints(JitTypeHintEntry* entries, size_t* pCount)
+    {
+        size_t count = *pCount;
+        if (count > 1)
+        {
+            qsort(entries, count, sizeof(JitTypeHintEntry), CompareJitTypeEntries);
+            size_t unique = 0;
+            for (size_t i = 0; i < count; ++i)
+            {
+                if (unique > 0 && strcmp(entries[unique - 1].name, entries[i].name) == 0)
+                {
+                    free(entries[unique - 1].name);
+                    entries[unique - 1] = entries[i];
+                }
+                else
+                {
+                    entries[unique++] = entries[i];
+                }
+            }
+            count = unique;
+        }
+        *pCount = count;
+    }
+
+    void SortAndDedupMethodHints(JitMethodHintEntry* entries, size_t* pCount)
+    {
+        size_t count = *pCount;
+        if (count > 1)
+        {
+            qsort(entries, count, sizeof(JitMethodHintEntry), CompareJitMethodEntries);
+            size_t unique = 0;
+            for (size_t i = 0; i < count; ++i)
+            {
+                if (unique > 0 && strcmp(entries[unique - 1].name, entries[i].name) == 0)
+                {
+                    FreeMethodHintContents(&entries[unique - 1]);
+                    entries[unique - 1] = entries[i];
+                }
+                else
+                {
+                    entries[unique++] = entries[i];
+                }
+            }
+            count = unique;
+        }
+        *pCount = count;
+    }
+
+    void ParseJitTypeHints(const rapidjson::Value& typesObject, const char* fileLabel)
+    {
+        if (!typesObject.IsObject())
+        {
+            fprintf(stderr, "NacreCraft.Runtime: %s: 'types' must be an object\n", fileLabel);
+            return;
+        }
+
+        size_t capacity = typesObject.MemberCount();
+        if (capacity == 0)
+            return;
+        if (capacity > kMaxTypeHints)
+        {
+            fprintf(stderr, "NacreCraft.Runtime: %s: too many type entries (%u)\n", fileLabel, static_cast<unsigned>(capacity));
+            return;
+        }
+
+        JitTypeHintEntry* entries = static_cast<JitTypeHintEntry*>(malloc(sizeof(JitTypeHintEntry) * capacity));
+        if (entries == nullptr)
+            return;
+
+        size_t count = 0;
+        int order = 0;
+        for (auto it = typesObject.MemberBegin(); it != typesObject.MemberEnd(); ++it)
+        {
+            const char* key = it->name.GetString();
+            if (key == nullptr || key[0] == '\0')
+                continue;
+
+            bool hasTier1 = false;
+            bool tier1 = false;
+            bool hasInlineBoost = false;
+            int inlineBoostMilli = kDefaultWeightMilli;
+            ParseJitCommonFields(it->value, fileLabel, key, &hasTier1, &tier1, &hasInlineBoost, &inlineBoostMilli);
+            if (!hasTier1 && !hasInlineBoost)
+                continue;
+
+            char* nameCopy = DuplicateString(key, it->name.GetStringLength());
+            if (nameCopy == nullptr)
+                continue;
+
+            JitTypeHintEntry& entry = entries[count];
+            entry.name = nameCopy;
+            entry.hasTier1 = hasTier1;
+            entry.tier1 = tier1;
+            entry.hasInlineBoost = hasInlineBoost;
+            entry.inlineBoostMilli = inlineBoostMilli;
+            entry.order = order++;
+            ++count;
+        }
+
+        SortAndDedupTypeHints(entries, &count);
+        s_jitTypeHints.entries = entries;
+        s_jitTypeHints.count = count;
+    }
+
+    void ParseJitMethodHints(const rapidjson::Value& methodsObject, const char* fileLabel)
+    {
+        if (!methodsObject.IsObject())
+        {
+            fprintf(stderr, "NacreCraft.Runtime: %s: 'methods' must be an object\n", fileLabel);
+            return;
+        }
+
+        size_t capacity = methodsObject.MemberCount();
+        if (capacity == 0)
+            return;
+        if (capacity > kMaxMethodHints)
+        {
+            fprintf(stderr,
+                    "NacreCraft.Runtime: %s: too many method entries (%u)\n",
+                    fileLabel,
+                    static_cast<unsigned>(capacity));
+            return;
+        }
+
+        JitMethodHintEntry* entries = static_cast<JitMethodHintEntry*>(malloc(sizeof(JitMethodHintEntry) * capacity));
+        if (entries == nullptr)
+            return;
+        memset(entries, 0, sizeof(JitMethodHintEntry) * capacity);
+
+        size_t count = 0;
+        int order = 0;
+        for (auto it = methodsObject.MemberBegin(); it != methodsObject.MemberEnd(); ++it)
+        {
+            const char* key = it->name.GetString();
+            if (key == nullptr || key[0] == '\0')
+                continue;
+
+            bool hasTier1 = false;
+            bool tier1 = false;
+            bool hasInlineBoost = false;
+            int inlineBoostMilli = kDefaultWeightMilli;
+            ParseJitCommonFields(it->value, fileLabel, key, &hasTier1, &tier1, &hasInlineBoost, &inlineBoostMilli);
+
+            NCBlockHint* blocks = nullptr;
+            size_t blockCount = 0;
+            NCDevirtHint* devirt = nullptr;
+            size_t devirtCount = 0;
+
+            if (it->value.IsObject())
+            {
+                const rapidjson::Value* blocksValue = FindMemberValue(it->value, "blocks");
+                if (blocksValue != nullptr)
+                {
+                    if (!blocksValue->IsObject())
+                    {
+                        fprintf(stderr,
+                                "NacreCraft.Runtime: %s: '%s'.blocks must be an object\n",
+                                fileLabel,
+                                key);
+                    }
+                    else if (blocksValue->MemberCount() > 0)
+                    {
+                        blocks = static_cast<NCBlockHint*>(malloc(sizeof(NCBlockHint) * blocksValue->MemberCount()));
+                        if (blocks != nullptr)
+                        {
+                            for (auto bit = blocksValue->MemberBegin(); bit != blocksValue->MemberEnd(); ++bit)
+                            {
+                                int ilOffset = 0;
+                                const char* offsetText = bit->name.GetString();
+                                if (!ParseNonNegativeInt(offsetText, &ilOffset))
+                                {
+                                    fprintf(stderr,
+                                            "NacreCraft.Runtime: %s: '%s'.blocks has invalid IL offset '%s'\n",
+                                            fileLabel,
+                                            key,
+                                            offsetText);
+                                    continue;
+                                }
+
+                                if (!bit->value.IsNumber())
+                                {
+                                    fprintf(stderr,
+                                            "NacreCraft.Runtime: %s: '%s'.blocks['%s'] must be a number\n",
+                                            fileLabel,
+                                            key,
+                                            offsetText);
+                                    continue;
+                                }
+
+                                double weight = bit->value.GetDouble();
+                                if (!(weight > 0.0))
+                                {
+                                    fprintf(stderr,
+                                            "NacreCraft.Runtime: %s: '%s'.blocks['%s'] must be positive\n",
+                                            fileLabel,
+                                            key,
+                                            offsetText);
+                                    continue;
+                                }
+
+                                const double maxWeight = 4294967295.0;
+                                if (weight > maxWeight)
+                                    weight = maxWeight;
+                                unsigned int weightValue = static_cast<unsigned int>(weight + 0.5);
+                                if (weightValue == 0)
+                                    weightValue = 1;
+
+                                if (blockCount >= kMaxBlockHintsPerMethod)
+                                {
+                                    fprintf(stderr,
+                                            "NacreCraft.Runtime: %s: '%s'.blocks exceeds %u entries; remaining entries ignored\n",
+                                            fileLabel,
+                                            key,
+                                            static_cast<unsigned>(kMaxBlockHintsPerMethod));
+                                    break;
+                                }
+
+                                blocks[blockCount].ilOffset = ilOffset;
+                                blocks[blockCount].weight = weightValue;
+                                ++blockCount;
+                            }
+
+                            if (blockCount > 1)
+                                qsort(blocks, blockCount, sizeof(NCBlockHint), CompareBlockHints);
+                            if (blockCount == 0)
+                            {
+                                free(blocks);
+                                blocks = nullptr;
+                            }
+                        }
+                    }
+                }
+
+                const rapidjson::Value* devirtValue = FindMemberValue(it->value, "devirt");
+                if (devirtValue != nullptr)
+                {
+                    if (!devirtValue->IsObject())
+                    {
+                        fprintf(stderr,
+                                "NacreCraft.Runtime: %s: '%s'.devirt must be an object\n",
+                                fileLabel,
+                                key);
+                    }
+                    else if (devirtValue->MemberCount() > 0)
+                    {
+                        devirt = static_cast<NCDevirtHint*>(malloc(sizeof(NCDevirtHint) * devirtValue->MemberCount()));
+                        if (devirt != nullptr)
+                        {
+                            for (auto dit = devirtValue->MemberBegin(); dit != devirtValue->MemberEnd(); ++dit)
+                            {
+                                int ilOffset = 0;
+                                const char* offsetText = dit->name.GetString();
+                                if (!ParseNonNegativeInt(offsetText, &ilOffset))
+                                {
+                                    fprintf(stderr,
+                                            "NacreCraft.Runtime: %s: '%s'.devirt has invalid IL offset '%s'\n",
+                                            fileLabel,
+                                            key,
+                                            offsetText);
+                                    continue;
+                                }
+
+                                if (!dit->value.IsString())
+                                {
+                                    fprintf(stderr,
+                                            "NacreCraft.Runtime: %s: '%s'.devirt['%s'] must be an assembly-qualified type name string\n",
+                                            fileLabel,
+                                            key,
+                                            offsetText);
+                                    continue;
+                                }
+
+                                if (dit->value.GetStringLength() == 0 ||
+                                    dit->value.GetStringLength() > kMaxDevirtTypeNameLength)
+                                {
+                                    fprintf(stderr,
+                                            "NacreCraft.Runtime: %s: '%s'.devirt['%s'] type name length is invalid\n",
+                                            fileLabel,
+                                            key,
+                                            offsetText);
+                                    continue;
+                                }
+
+                                if (devirtCount >= kMaxDevirtHintsPerMethod)
+                                {
+                                    fprintf(stderr,
+                                            "NacreCraft.Runtime: %s: '%s'.devirt exceeds %u entries; remaining entries ignored\n",
+                                            fileLabel,
+                                            key,
+                                            static_cast<unsigned>(kMaxDevirtHintsPerMethod));
+                                    break;
+                                }
+
+                                char* typeNameCopy = DuplicateString(dit->value.GetString(), dit->value.GetStringLength());
+                                if (typeNameCopy == nullptr)
+                                    continue;
+
+                                devirt[devirtCount].ilOffset = ilOffset;
+                                devirt[devirtCount].likelihood = 100;
+                                devirt[devirtCount].typeName = typeNameCopy;
+                                ++devirtCount;
+                            }
+
+                            if (devirtCount == 0)
+                            {
+                                free(devirt);
+                                devirt = nullptr;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!hasTier1 && !hasInlineBoost && blockCount == 0 && devirtCount == 0)
+                continue;
+
+            char* nameCopy = DuplicateString(key, it->name.GetStringLength());
+            if (nameCopy == nullptr)
+            {
+                for (size_t i = 0; i < devirtCount; ++i)
+                    free(const_cast<char*>(devirt[i].typeName));
+                free(devirt);
+                free(blocks);
+                continue;
+            }
+
+            JitMethodHintEntry& entry = entries[count];
+            entry.name = nameCopy;
+            entry.hasTier1 = hasTier1;
+            entry.tier1 = tier1;
+            entry.hasInlineBoost = hasInlineBoost;
+            entry.inlineBoostMilli = inlineBoostMilli;
+            entry.blocks = blocks;
+            entry.blockCount = blockCount;
+            entry.devirt = devirt;
+            entry.devirtCount = devirtCount;
+            entry.order = order++;
+            ++count;
+        }
+
+        SortAndDedupMethodHints(entries, &count);
+        s_jitMethodHints.entries = entries;
+        s_jitMethodHints.count = count;
+    }
+
+    void ParseJitHintsFile(const SString& path)
+    {
+        const char* fileLabel = "nacre-jit.json";
+        size_t fileSize = 0;
+        char* data = ReadConfigFile(path, &fileSize);
+        if (data == nullptr)
+        {
+            NCProfileConfig::Trace("%s absent or unreadable; using defaults\n", fileLabel);
+            return;
+        }
+
+        const char* parseData = data;
+        size_t parseSize = fileSize;
+        if (parseSize >= 3 &&
+            static_cast<unsigned char>(parseData[0]) == 0xEF &&
+            static_cast<unsigned char>(parseData[1]) == 0xBB &&
+            static_cast<unsigned char>(parseData[2]) == 0xBF)
+        {
+            parseData += 3;
+            parseSize -= 3;
+        }
+
+        rapidjson::Document doc;
+        doc.Parse<rapidjson::kParseCommentsFlag>(parseData, parseSize);
+        if (doc.HasParseError() || !doc.IsObject())
+        {
+            fprintf(stderr,
+                    "NacreCraft.Runtime: ignoring malformed %s (JSON error %u at offset %u)\n",
+                    fileLabel,
+                    static_cast<unsigned>(doc.GetParseError()),
+                    static_cast<unsigned>(doc.GetErrorOffset()));
+            free(data);
+            return;
+        }
+
+        const rapidjson::Value* typesValue = FindMemberValue(doc, "types");
+        if (typesValue != nullptr)
+            ParseJitTypeHints(*typesValue, fileLabel);
+
+        const rapidjson::Value* methodsValue = FindMemberValue(doc, "methods");
+        if (methodsValue != nullptr)
+            ParseJitMethodHints(*methodsValue, fileLabel);
+
+        free(data);
+    }
 } // namespace
 
 void NCProfileConfig::Initialize()
@@ -281,6 +900,14 @@ void NCProfileConfig::Initialize()
 
     const char* traceEnv = getenv("NC_PROFILE_TRACE");
     s_traceEnabled = (traceEnv != nullptr && traceEnv[0] != '\0' && strcmp(traceEnv, "0") != 0);
+
+    const char* staticOptEnv = getenv("NC_STATIC_OPT");
+    if (staticOptEnv != nullptr &&
+        (strcmp(staticOptEnv, "0") == 0 || strcmp(staticOptEnv, "false") == 0 || strcmp(staticOptEnv, "FALSE") == 0 ||
+         strcmp(staticOptEnv, "off") == 0))
+    {
+        s_staticOptEnabled = false;
+    }
 
     SString appBase;
     if (!HostInformation::GetProperty("APP_CONTEXT_BASE_DIRECTORY", appBase))
@@ -307,10 +934,24 @@ void NCProfileConfig::Initialize()
     path.Append(W("nacre-pgo.json"));
     ParseWeightsFile(path, "nacre-pgo.json", kPgoMinMilli, kPgoMaxMilli, &s_pgoTable, nullptr);
 
-    Trace("loaded tiering=%u entries pgo=%u entries disableTieringDelay=%d\n",
+    if (s_staticOptEnabled)
+    {
+        path.Set(basePath.GetUnicode());
+        path.Append(W("nacre-jit.json"));
+        ParseJitHintsFile(path);
+    }
+    else
+    {
+        Trace("static JIT optimizations disabled (NC_STATIC_OPT=0)\n");
+    }
+
+    Trace("loaded tiering=%u entries pgo=%u entries jitTypes=%u jitMethods=%u disableTieringDelay=%d staticOpt=%d\n",
           static_cast<unsigned>(s_tieringTable.count),
           static_cast<unsigned>(s_pgoTable.count),
-          s_disableTieringDelay ? 1 : 0);
+          static_cast<unsigned>(s_jitTypeHints.count),
+          static_cast<unsigned>(s_jitMethodHints.count),
+          s_disableTieringDelay ? 1 : 0,
+          s_staticOptEnabled ? 1 : 0);
 }
 
 bool NCProfileConfig::HasTieringWeights()
@@ -429,6 +1070,32 @@ bool NCProfileConfig::GetCanonicalTypeName(MethodDesc* pMethodDesc, char* buffer
     return pos != 0;
 }
 
+bool NCProfileConfig::GetCanonicalMethodName(MethodDesc* pMethodDesc, char* buffer, size_t bufferSize)
+{
+    WRAPPER_NO_CONTRACT;
+
+    if (pMethodDesc == nullptr || buffer == nullptr || bufferSize == 0)
+        return false;
+    buffer[0] = '\0';
+
+    if (!GetCanonicalTypeName(pMethodDesc, buffer, bufferSize))
+        return false;
+
+    size_t typeLength = strlen(buffer);
+    const char* methodName = pMethodDesc->GetName();
+    if (methodName == nullptr || methodName[0] == '\0')
+        return false;
+
+    size_t methodLength = strlen(methodName);
+    if (typeLength + 1 + methodLength >= bufferSize)
+        return false;
+
+    buffer[typeLength] = ':';
+    memcpy(buffer + typeLength + 1, methodName, methodLength);
+    buffer[typeLength + 1 + methodLength] = '\0';
+    return true;
+}
+
 int NCProfileConfig::LookupTieringWeightMilli(const char* typeName)
 {
     return LookupTable(s_tieringTable, typeName);
@@ -437,6 +1104,126 @@ int NCProfileConfig::LookupTieringWeightMilli(const char* typeName)
 int NCProfileConfig::LookupPgoWeightMilli(const char* typeName)
 {
     return LookupTable(s_pgoTable, typeName);
+}
+
+bool NCProfileConfig::StaticOptimizationsEnabled()
+{
+    return s_staticOptEnabled;
+}
+
+bool NCProfileConfig::HasStaticJitHints()
+{
+    return s_staticOptEnabled && (s_jitTypeHints.count != 0 || s_jitMethodHints.count != 0);
+}
+
+bool NCProfileConfig::IsTier1First(MethodDesc* pMethodDesc)
+{
+    if (!HasStaticJitHints() || pMethodDesc == nullptr)
+        return false;
+
+    char typeName[kMaxTypeNameLength];
+    if (!GetCanonicalTypeName(pMethodDesc, typeName, sizeof(typeName)))
+        return false;
+
+    char methodName[kMaxTypeNameLength + 256];
+    if (GetCanonicalMethodName(pMethodDesc, methodName, sizeof(methodName)))
+    {
+        const JitMethodHintEntry* methodHint = LookupJitMethodEntry(methodName);
+        if (methodHint != nullptr && methodHint->hasTier1)
+            return methodHint->tier1;
+    }
+
+    const JitTypeHintEntry* typeHint = LookupJitTypeEntry(typeName);
+    return (typeHint != nullptr && typeHint->hasTier1) ? typeHint->tier1 : false;
+}
+
+int NCProfileConfig::GetInlineBoostMilli(MethodDesc* pMethodDesc)
+{
+    if (!HasStaticJitHints() || pMethodDesc == nullptr)
+        return kDefaultWeightMilli;
+
+    char typeName[kMaxTypeNameLength];
+    if (!GetCanonicalTypeName(pMethodDesc, typeName, sizeof(typeName)))
+        return kDefaultWeightMilli;
+
+    char methodName[kMaxTypeNameLength + 256];
+    if (GetCanonicalMethodName(pMethodDesc, methodName, sizeof(methodName)))
+    {
+        const JitMethodHintEntry* methodHint = LookupJitMethodEntry(methodName);
+        if (methodHint != nullptr && methodHint->hasInlineBoost)
+            return methodHint->inlineBoostMilli;
+    }
+
+    const JitTypeHintEntry* typeHint = LookupJitTypeEntry(typeName);
+    return (typeHint != nullptr && typeHint->hasInlineBoost) ? typeHint->inlineBoostMilli : kDefaultWeightMilli;
+}
+
+int NCProfileConfig::LookupInlineBoostMilliForKey(const char* methodOrTypeKey)
+{
+    if (!HasStaticJitHints() || methodOrTypeKey == nullptr || methodOrTypeKey[0] == '\0')
+        return 0;
+
+    const JitMethodHintEntry* methodHint = LookupJitMethodEntry(methodOrTypeKey);
+    if (methodHint != nullptr && methodHint->hasInlineBoost)
+        return methodHint->inlineBoostMilli;
+
+    const JitTypeHintEntry* typeHint = LookupJitTypeEntry(methodOrTypeKey);
+    if (typeHint != nullptr && typeHint->hasInlineBoost)
+        return typeHint->inlineBoostMilli;
+
+    const char* lastColon = strrchr(methodOrTypeKey, ':');
+    if (lastColon != nullptr)
+    {
+        size_t typeLength = static_cast<size_t>(lastColon - methodOrTypeKey);
+        if (typeLength > 0 && typeLength < kMaxTypeNameLength)
+        {
+            char typeName[kMaxTypeNameLength];
+            memcpy(typeName, methodOrTypeKey, typeLength);
+            typeName[typeLength] = '\0';
+            typeHint = LookupJitTypeEntry(typeName);
+            if (typeHint != nullptr && typeHint->hasInlineBoost)
+                return typeHint->inlineBoostMilli;
+        }
+    }
+
+    return 0;
+}
+
+bool NCProfileConfig::GetStaticPgoHints(MethodDesc* pMethodDesc,
+                                        const NCBlockHint** ppBlockHints,
+                                        size_t* pBlockHintCount,
+                                        const NCDevirtHint** ppDevirtHints,
+                                        size_t* pDevirtHintCount)
+{
+    if (ppBlockHints != nullptr)
+        *ppBlockHints = nullptr;
+    if (pBlockHintCount != nullptr)
+        *pBlockHintCount = 0;
+    if (ppDevirtHints != nullptr)
+        *ppDevirtHints = nullptr;
+    if (pDevirtHintCount != nullptr)
+        *pDevirtHintCount = 0;
+
+    if (!HasStaticJitHints() || pMethodDesc == nullptr)
+        return false;
+
+    char methodName[kMaxTypeNameLength + 256];
+    if (!GetCanonicalMethodName(pMethodDesc, methodName, sizeof(methodName)))
+        return false;
+
+    const JitMethodHintEntry* methodHint = LookupJitMethodEntry(methodName);
+    if (methodHint == nullptr || (methodHint->blockCount == 0 && methodHint->devirtCount == 0))
+        return false;
+
+    if (ppBlockHints != nullptr)
+        *ppBlockHints = methodHint->blocks;
+    if (pBlockHintCount != nullptr)
+        *pBlockHintCount = methodHint->blockCount;
+    if (ppDevirtHints != nullptr)
+        *ppDevirtHints = methodHint->devirt;
+    if (pDevirtHintCount != nullptr)
+        *pDevirtHintCount = methodHint->devirtCount;
+    return true;
 }
 
 int NCProfileConfig::GetTieringWeightMilli(MethodDesc* pMethodDesc)

@@ -7086,6 +7086,14 @@ void Compiler::pickGDV(GenTreeCall*           call,
         return;
     }
 
+    if (JitConfig.NcProfileTrace() != 0)
+    {
+        printf("NCPROF: jit gdv ilOffset=%d classes=%u methods=%u\n",
+               (int)ilOffset,
+               numberOfClasses,
+               numberOfMethods);
+    }
+
 #ifdef DEBUG
     if ((verbose || JitConfig.EnableExtraSuperPmiQueries()) && (numberOfClasses > 0) && verboseLogging)
     {
