@@ -16,23 +16,34 @@ namespace
         static const char kPgoPrefix[] = "NcPgoWeight:";
         static const char kTierPrefix[] = "NcTierWeight:";
         static const char kInlineBoostPrefix[] = "NcInlineBoost:";
-        int weightMilli = 0;
+        bool isPgo = (strncmp(name, kPgoPrefix, sizeof(kPgoPrefix) - 1) == 0);
+        bool isTier = !isPgo && (strncmp(name, kTierPrefix, sizeof(kTierPrefix) - 1) == 0);
+        bool isInlineBoost = !isPgo && !isTier && (strncmp(name, kInlineBoostPrefix, sizeof(kInlineBoostPrefix) - 1) == 0);
+        if (!isPgo && !isTier && !isInlineBoost)
+            return nullptr;
 
-        if (strncmp(name, kPgoPrefix, sizeof(kPgoPrefix) - 1) == 0)
+        int weightMilli = 0;
+        MethodDesc* currentJitMethod = NCProfileConfig::GetCurrentJitMethod();
+        if (isPgo)
         {
-            weightMilli = NCProfileConfig::LookupPgoWeightMilli(name + sizeof(kPgoPrefix) - 1);
+            if (currentJitMethod != nullptr)
+                weightMilli = NCProfileConfig::LookupPgoWeightMilliForMethod(currentJitMethod);
+            else
+                weightMilli = NCProfileConfig::LookupPgoWeightMilli(name + sizeof(kPgoPrefix) - 1);
         }
-        else if (strncmp(name, kTierPrefix, sizeof(kTierPrefix) - 1) == 0)
+        else if (isTier)
         {
-            weightMilli = NCProfileConfig::LookupTieringWeightMilli(name + sizeof(kTierPrefix) - 1);
-        }
-        else if (strncmp(name, kInlineBoostPrefix, sizeof(kInlineBoostPrefix) - 1) == 0)
-        {
-            weightMilli = NCProfileConfig::LookupInlineBoostMilliForKey(name + sizeof(kInlineBoostPrefix) - 1);
+            if (currentJitMethod != nullptr)
+                weightMilli = NCProfileConfig::LookupTieringWeightMilliForMethod(currentJitMethod);
+            else
+                weightMilli = NCProfileConfig::LookupTieringWeightMilli(name + sizeof(kTierPrefix) - 1);
         }
         else
         {
-            return nullptr;
+            if (currentJitMethod != nullptr)
+                weightMilli = NCProfileConfig::LookupInlineBoostMilliForMethod(currentJitMethod);
+            else
+                weightMilli = NCProfileConfig::LookupInlineBoostMilliForKey(name + sizeof(kInlineBoostPrefix) - 1);
         }
 
         if (weightMilli <= 0)

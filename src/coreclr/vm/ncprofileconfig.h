@@ -38,16 +38,27 @@ public:
 
     static bool HasTieringWeights();
     static bool HasPgoWeights();
-    static bool ShouldDisableTieringDelay();
     static bool TraceEnabled();
 
-    // Returns weight in thousandths (1000 = 1.0). Unconfigured types return 1000.
+    // Returns weight in thousandths (1000 = 1.0). Unconfigured methods return 1000.
     static int GetTieringWeightMilli(MethodDesc* pMethodDesc);
     static int GetPgoWeightMilli(MethodDesc* pMethodDesc);
 
-    // Lookup by canonical metadata type name. Returns 0 when not configured.
+    // Returns the configured weight in thousandths, or 0 when no entry matches.
+    static int LookupTieringWeightMilliForMethod(MethodDesc* pMethodDesc);
+    static int LookupPgoWeightMilliForMethod(MethodDesc* pMethodDesc);
+    static int LookupInlineBoostMilliForMethod(MethodDesc* pMethodDesc);
+    static bool ShouldBypassTieringDelay(MethodDesc* pMethodDesc);
+
+    // Fallback lookups by canonical metadata name (no method signature/assembly context).
+    // Return 0 when not configured.
     static int LookupTieringWeightMilli(const char* typeName);
     static int LookupPgoWeightMilli(const char* typeName);
+
+    // Root method currently being JIT-compiled on this thread, used to resolve
+    // method-level/overload/assembly-qualified hints from JitHost queries.
+    static MethodDesc* SetCurrentJitMethod(MethodDesc* pMethodDesc);
+    static MethodDesc* GetCurrentJitMethod();
 
     // Static JIT hints from nacre-jit.json (master switch: NC_STATIC_OPT, enabled by default).
     static bool StaticOptimizationsEnabled();
@@ -76,6 +87,7 @@ public:
     // GC_NOTRIGGER and inside CodeVersionManager locks.
     static bool GetCanonicalTypeName(MethodDesc* pMethodDesc, char* buffer, size_t bufferSize);
     static bool GetCanonicalMethodName(MethodDesc* pMethodDesc, char* buffer, size_t bufferSize);
+    static bool GetCanonicalMethodSignature(MethodDesc* pMethodDesc, char* buffer, size_t bufferSize);
 
     static void Trace(const char* format, ...);
 };

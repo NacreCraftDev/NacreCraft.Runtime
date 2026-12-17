@@ -84,42 +84,49 @@ catcher frame's stack. No vectored-exception-handler fallback is involved.
 
 ### Startup profile weights (experimental)
 
-The runtime can read two optional JSON files from the application base directory
-(`AppContext.BaseDirectory`, exposed by the host as `APP_CONTEXT_BASE_DIRECTORY`) during CLR startup,
-before any managed code runs. They let a frequently restarted application provide static hotness
-hints instead of waiting for tiered compilation and dynamic PGO to warm up:
+The runtime can read optional JSON files during CLR startup, before any managed code runs, from a
+config directory resolved in this order: `NC_CONFIG_DIR` environment variable, the host-provided
+`APP_CONTEXT_BASE_DIRECTORY` (`AppContext.BaseDirectory`), then the executable's directory (for
+custom hosts without `APP_CONTEXT_BASE_DIRECTORY`). They let a frequently restarted application
+provide static hotness hints instead of waiting for tiered compilation and dynamic PGO to warm up:
 
-- `nacre-tiering.json`: per-type tier-promotion weights.
-- `nacre-pgo.json`: per-type PGO optimization weights.
+- `nacre-tiering.json`: per-type/per-method tier-promotion weights.
+- `nacre-pgo.json`: per-type/per-method PGO optimization weights.
 
-Both files are optional and share the same format: a JSON object (comments are allowed) mapping a
-canonical metadata type name to a positive number:
+Both files are optional and share one key syntax:
+`TypePattern[:MethodPattern[(ParameterTypes)]][, AssemblyName]`. A JSON object (comments allowed)
+maps a key to a positive number:
 
 ```json
 {
   "NacreCraft.Network.PacketProcessor": 30.0,
-  "NacreCraft.World.ChunkManager": 2.0
+  "NacreCraft.World.ChunkManager:Update*": 2.0,
+  "NacreCraft.Network.PacketProcessor:Handle(System.Int32), NacreCraft.Network": 8.0
 }
 ```
 
-Type names are metadata full names: namespace separated by `.`, nested types by `+`
+Type names use canonical metadata names: namespace separated by `.`, nested types by `+`
 (`Namespace.Outer+Inner`), generic type definitions keep the backtick arity suffix
-(``System.Collections.Generic.List`1``). No assembly name or generic instantiation is used. A weight
-applies to the type definition and therefore to every method declared on that type and to all generic
-instantiations of it. Dynamic methods and non-TypeDef types are ignored. Missing files are silent;
-malformed files print a warning to stderr and are ignored; invalid entries are skipped.
+(``System.Collections.Generic.List`1``). Optional method keys append `:Method`; optional parameter
+signatures `(System.Int32,System.String)` disambiguate overloads (canonical `System.*` primitive names,
+nested `+`, generic definitions/constructed types, arrays `[]`, byref `&`, pointer `*`; return types
+are not included). Optional `, AssemblyName` restricts matching to one simple assembly name
+(case-insensitive, `.dll` optional). `*` and `?` wildcards are supported in type and method name
+patterns. More specific entries win (method over type, signature over none, assembly-qualified over
+unqualified, exact over wildcard); dynamic methods and non-TypeDef types are ignored. Missing files
+are silent; malformed files print a warning to stderr and are ignored; invalid entries are skipped.
 
 Tiering weights (`nacre-tiering.json`, range `0.01`-`100.0`, default `1.0`):
 
 - Call-count threshold for each method's code version is scaled to `ceil(baseThreshold / weight)`,
   clamped to `[1, 65535]` (applied after the existing cast-helper halving rule).
-- Weights greater than `1.0` are placed in a high-priority optimization queue so they are jit-compiled
-  ahead of normal methods.
-- If the file contains any weight greater than `1.0`, the initial call-counting delay is skipped for
-  the process so weighted methods can start counting calls immediately during startup. If all weights
-  are `<= 1.0`, the delay is unchanged.
+- Methods whose effective weight is greater than `1.0` are placed in a high-priority optimization
+  queue so they are jit-compiled ahead of normal methods.
+- Methods whose effective weight is greater than `1.0` bypass the initial call-counting delay
+  individually; unconfigured/weight `<= 1.0` methods keep the normal delay and cold paths are
+  unaffected.
 - OSR: the JIT scales `TC_OnStackReplacement_InitialCounter` by `1 / weight` (rounded up, minimum 1)
-  for the root method, so loops in configured types trigger OSR sooner.
+  for the root method, so loops in configured types/methods trigger OSR sooner.
 
 PGO weights (`nacre-pgo.json`, range `0.05`-`16.0`, default `1.0`):
 
@@ -127,23 +134,27 @@ PGO weights (`nacre-pgo.json`, range `0.05`-`16.0`, default `1.0`):
   inliner when the root method has profile weights. With trusted profile data the formula is
   `multiplier *= (1 - profTrust) + min(profileFrequency, 1) * (profScale * pgoWeight)`; without
   trusted profile data it is `multiplier *= min(profileFrequency, 1) * (profScale * pgoWeight)`.
-  Weights above `1.0` make PGO-hot callsites in the configured type more attractive to inline; weights
-  below `1.0` dampen the profile influence.
+  Weights above `1.0` make PGO-hot callsites in the configured type/method more attractive to inline;
+  weights below `1.0` dampen the profile influence.
 - In this version the PGO weight applies to profile-driven inlining in `ExtendedDefaultPolicy` only
   and only when profile data exists.
 
 Set `NC_PROFILE_TRACE=1` to print startup config loading, matched tiering weights/thresholds, queue
-priority, OSR/JIT weight lookups, and malformed-entry details to stderr.
+priority, per-method delay bypass, OSR/JIT weight lookups, and malformed-entry details to stderr.
 
 Static JIT hints are read from an optional `nacre-jit.json` in the same directory (enabled by default,
-disable with `NC_STATIC_OPT=0`). It supports per-type/per-method `tier1` (skip Tier0 and compile
+disable with `NC_STATIC_OPT=0`). It supports type and method `tier1` (skip Tier0 and compile
 optimized on first JIT), `inlineBoost` (multiply inline size limit and profitability), `blocks`
 (static basic-block weights injected as fallback PGO profile), `devirt` (guarded-devirtualization
 likely class per IL offset) and `precompile` (methods prepared in the background after loader
-injection). After injection hooks/code rewrites are installed, the loader calls
-`System.Runtime.CompilerServices.NcRuntime.NotifyLoaderReady()`; a background thread resolves
-`Type:Method` keys and calls `RuntimeHelpers.PrepareMethod` without executing methods or triggering
-static constructors (`WaitForPrecompile(ms)` is available to wait for completion). See
+injection). Keys support overload signatures, wildcards, assembly qualifiers, and closed generic
+type/method arguments for precompilation. After injection hooks/code rewrites are installed, the
+loader calls `System.Runtime.CompilerServices.NcRuntime.NotifyLoaderReady()`; a background thread
+resolves matching types/methods (loading an explicitly assembly-qualified assembly if necessary) and
+calls `RuntimeHelpers.PrepareMethod` without executing methods or triggering static constructors
+(`WaitForPrecompile(ms)` waits for completion). Static `blocks`/`devirt` are fallback-only: dynamic
+or ReadyToRun PGO data takes precedence so long-running processes optimize from runtime behavior
+rather than static guesses. See
 [docs/design/nacre-static-prestart-optimizations.md](docs/design/nacre-static-prestart-optimizations.md)
 for the full configuration reference, implementation overview and integration notes.
 
@@ -157,11 +168,12 @@ values `1`–`32767`) for the managed portable thread pool, overriding matching
 runtimeconfig/environment values; values are validated by the existing GC and ThreadPool configuration
 logic.
 
-Limits: type-definition granularity only (no per-method, wildcard, or assembly matching); shared
-generic definitions share one weight; presence of any tiering weight `> 1.0` disables the initial
-call-counting delay process-wide; ThreadPool presets apply only when `UseWindowsThreadPool` is not
-enabled; the config files are read once at startup and not reloaded; custom hosts that do not provide
-the `APP_CONTEXT_BASE_DIRECTORY` runtime property skip the files.
+Limits: weight/JIT hints match metadata type/method definitions (generic definitions share a weight;
+constructed generic syntax is for precompilation); parameter signatures cover parameter types only
+(return-type-only IL overloads share configuration); wildcards are limited to type/method name
+patterns; ThreadPool presets apply only when `UseWindowsThreadPool` is not enabled; config files are
+read once at startup and not reloaded; static block/devirt hints are ignored whenever dynamic or R2R
+PGO data exists by design.
 
 ## Building
 

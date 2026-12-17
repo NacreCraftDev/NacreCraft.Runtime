@@ -47,6 +47,7 @@ namespace
     const size_t kMaxBlockHintsPerMethod = 512;
     const size_t kMaxDevirtHintsPerMethod = 32;
     const size_t kMaxDevirtTypeNameLength = 512;
+    const size_t kMaxMethodSignatureLength = 2048;
     const size_t kMaxGcBoolOverrides = 32;
     const size_t kMaxGcIntOverrides = 32;
     const int kMaxThreadPoolThreadCount = 32767;
@@ -107,9 +108,24 @@ namespace
         { "compactRatio", "GCCompactRatio" },
     };
 
+    // Parsed config key:
+    //   TypePattern [":" MethodPattern ["(" ParamTypes ")"]] ["," AssemblyName]
+    // TypePattern/MethodPattern may contain '*' and '?' wildcards.
+    struct KeySpec
+    {
+        char* raw;
+        char* typePattern;
+        char* methodPattern;
+        char* signature;
+        char* assembly;
+        int specificity;
+        bool typeWildcard;
+        bool methodWildcard;
+    };
+
     struct WeightEntry
     {
-        char* name;
+        KeySpec key;
         int weightMilli;
         int order;
     };
@@ -118,11 +134,13 @@ namespace
     {
         WeightEntry* entries = nullptr;
         size_t count = 0;
+        bool advanced = false;
+        bool hasSignatureKeys = false;
     };
 
     struct JitTypeHintEntry
     {
-        char* name;
+        KeySpec key;
         bool hasTier1;
         bool tier1;
         bool hasInlineBoost;
@@ -132,7 +150,7 @@ namespace
 
     struct JitMethodHintEntry
     {
-        char* name;
+        KeySpec key;
         bool hasTier1;
         bool tier1;
         bool precompile;
@@ -149,12 +167,15 @@ namespace
     {
         JitTypeHintEntry* entries = nullptr;
         size_t count = 0;
+        bool advanced = false;
     };
 
     struct JitMethodHintTable
     {
         JitMethodHintEntry* entries = nullptr;
         size_t count = 0;
+        bool advanced = false;
+        bool hasSignatureKeys = false;
     };
 
     WeightTable s_tieringTable;
@@ -171,46 +192,32 @@ namespace
     int s_threadPoolMaxThreads = 0;
     bool s_initialized = false;
     bool s_traceEnabled = false;
-    bool s_disableTieringDelay = false;
     bool s_staticOptEnabled = true;
     bool s_runtimeOptEnabled = true;
+
+    thread_local MethodDesc* t_currentJitMethod = nullptr;
+
+    bool IsAsciiSpace(char c);
+    char* DuplicateString(const char* text, size_t length);
+    bool ParseKeySpec(const char* text, KeySpec* pKey);
+    void FreeKeySpec(KeySpec* pKey);
+    bool IsSimpleTypeKey(const KeySpec& key);
 
     int CompareWeightEntries(const void* a, const void* b)
     {
         const WeightEntry* ea = static_cast<const WeightEntry*>(a);
         const WeightEntry* eb = static_cast<const WeightEntry*>(b);
-        int cmp = strcmp(ea->name, eb->name);
+        int cmp = strcmp(ea->key.raw, eb->key.raw);
         if (cmp != 0)
             return cmp;
         return (ea->order < eb->order) ? -1 : (ea->order > eb->order) ? 1 : 0;
-    }
-
-    int LookupTable(const WeightTable& table, const char* typeName)
-    {
-        if (table.count == 0 || typeName == nullptr)
-            return 0;
-
-        size_t lo = 0;
-        size_t hi = table.count;
-        while (lo < hi)
-        {
-            size_t mid = lo + (hi - lo) / 2;
-            int cmp = strcmp(typeName, table.entries[mid].name);
-            if (cmp == 0)
-                return table.entries[mid].weightMilli;
-            if (cmp < 0)
-                hi = mid;
-            else
-                lo = mid + 1;
-        }
-        return 0;
     }
 
     int CompareJitTypeEntries(const void* a, const void* b)
     {
         const JitTypeHintEntry* ea = static_cast<const JitTypeHintEntry*>(a);
         const JitTypeHintEntry* eb = static_cast<const JitTypeHintEntry*>(b);
-        int cmp = strcmp(ea->name, eb->name);
+        int cmp = strcmp(ea->key.raw, eb->key.raw);
         if (cmp != 0)
             return cmp;
         return (ea->order < eb->order) ? -1 : (ea->order > eb->order) ? 1 : 0;
@@ -220,7 +227,7 @@ namespace
     {
         const JitMethodHintEntry* ea = static_cast<const JitMethodHintEntry*>(a);
         const JitMethodHintEntry* eb = static_cast<const JitMethodHintEntry*>(b);
-        int cmp = strcmp(ea->name, eb->name);
+        int cmp = strcmp(ea->key.raw, eb->key.raw);
         if (cmp != 0)
             return cmp;
         return (ea->order < eb->order) ? -1 : (ea->order > eb->order) ? 1 : 0;
@@ -231,48 +238,6 @@ namespace
         const NCBlockHint* ha = static_cast<const NCBlockHint*>(a);
         const NCBlockHint* hb = static_cast<const NCBlockHint*>(b);
         return (ha->ilOffset < hb->ilOffset) ? -1 : (ha->ilOffset > hb->ilOffset) ? 1 : 0;
-    }
-
-    const JitTypeHintEntry* LookupJitTypeEntry(const char* name)
-    {
-        if (s_jitTypeHints.count == 0 || name == nullptr)
-            return nullptr;
-
-        size_t lo = 0;
-        size_t hi = s_jitTypeHints.count;
-        while (lo < hi)
-        {
-            size_t mid = lo + (hi - lo) / 2;
-            int cmp = strcmp(name, s_jitTypeHints.entries[mid].name);
-            if (cmp == 0)
-                return &s_jitTypeHints.entries[mid];
-            if (cmp < 0)
-                hi = mid;
-            else
-                lo = mid + 1;
-        }
-        return nullptr;
-    }
-
-    const JitMethodHintEntry* LookupJitMethodEntry(const char* name)
-    {
-        if (s_jitMethodHints.count == 0 || name == nullptr)
-            return nullptr;
-
-        size_t lo = 0;
-        size_t hi = s_jitMethodHints.count;
-        while (lo < hi)
-        {
-            size_t mid = lo + (hi - lo) / 2;
-            int cmp = strcmp(name, s_jitMethodHints.entries[mid].name);
-            if (cmp == 0)
-                return &s_jitMethodHints.entries[mid];
-            if (cmp < 0)
-                hi = mid;
-            else
-                lo = mid + 1;
-        }
-        return nullptr;
     }
 
     char* ReadConfigFile(const SString& path, size_t* pSize)
@@ -329,8 +294,7 @@ namespace
                           const char* fileLabel,
                           int minMilli,
                           int maxMilli,
-                          WeightTable* pTable,
-                          bool* pHasFastEntry)
+                          WeightTable* pTable)
     {
         size_t fileSize = 0;
         char* data = ReadConfigFile(path, &fileSize);
@@ -375,6 +339,7 @@ namespace
                 free(data);
                 return;
             }
+            memset(entries, 0, sizeof(WeightEntry) * capacity);
 
             size_t count = 0;
             int order = 0;
@@ -388,7 +353,7 @@ namespace
                 if (!value.IsNumber())
                 {
                     fprintf(stderr,
-                            "NacreCraft.Runtime: %s: ignoring non-numeric weight for type '%s'\n",
+                            "NacreCraft.Runtime: %s: ignoring non-numeric weight for entry '%s'\n",
                             fileLabel,
                             key);
                     continue;
@@ -398,7 +363,7 @@ namespace
                 if (!(weight > 0.0))
                 {
                     fprintf(stderr,
-                            "NacreCraft.Runtime: %s: ignoring non-positive weight for type '%s'\n",
+                            "NacreCraft.Runtime: %s: ignoring non-positive weight for entry '%s'\n",
                             fileLabel,
                             key);
                     continue;
@@ -415,33 +380,33 @@ namespace
                 if (weightMilli > maxMilli)
                     weightMilli = maxMilli;
 
-                size_t keyLength = it->name.GetStringLength();
-                char* nameCopy = static_cast<char*>(malloc(keyLength + 1));
-                if (nameCopy == nullptr)
+                KeySpec parsedKey;
+                if (!ParseKeySpec(key, &parsedKey))
+                {
+                    fprintf(stderr,
+                            "NacreCraft.Runtime: %s: ignoring invalid key '%s'\n",
+                            fileLabel,
+                            key);
                     continue;
-                memcpy(nameCopy, key, keyLength);
-                nameCopy[keyLength] = '\0';
+                }
 
-                entries[count].name = nameCopy;
+                entries[count].key = parsedKey;
                 entries[count].weightMilli = weightMilli;
                 entries[count].order = order++;
                 ++count;
-
-                if (pHasFastEntry != nullptr && weightMilli > kDefaultWeightMilli)
-                    *pHasFastEntry = true;
             }
 
             if (count > 1)
             {
                 qsort(entries, count, sizeof(WeightEntry), CompareWeightEntries);
 
-                // Collapse duplicate type names, keeping the last entry in the file.
+                // Collapse duplicate key strings, keeping the last entry in the file.
                 size_t unique = 0;
                 for (size_t i = 0; i < count; ++i)
                 {
-                    if (unique > 0 && strcmp(entries[unique - 1].name, entries[i].name) == 0)
+                    if (unique > 0 && strcmp(entries[unique - 1].key.raw, entries[i].key.raw) == 0)
                     {
-                        free(entries[unique - 1].name);
+                        FreeKeySpec(&entries[unique - 1].key);
                         entries[unique - 1] = entries[i];
                     }
                     else
@@ -454,9 +419,21 @@ namespace
 
             pTable->entries = entries;
             pTable->count = count;
+            for (size_t i = 0; i < count; ++i)
+            {
+                if (!IsSimpleTypeKey(entries[i].key))
+                    pTable->advanced = true;
+                if (entries[i].key.signature != nullptr)
+                    pTable->hasSignatureKeys = true;
+            }
         }
 
         free(data);
+    }
+
+    bool IsAsciiSpace(char c)
+    {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
     }
 
     char* DuplicateString(const char* text, size_t length)
@@ -468,6 +445,345 @@ namespace
             copy[length] = '\0';
         }
         return copy;
+    }
+
+    char* DuplicateTrimmedString(const char* start, const char* end)
+    {
+        while (start < end && IsAsciiSpace(*start))
+            ++start;
+        while (end > start && IsAsciiSpace(end[-1]))
+            --end;
+        if (start == end)
+            return nullptr;
+        return DuplicateString(start, static_cast<size_t>(end - start));
+    }
+
+    bool ContainsWildcard(const char* text)
+    {
+        if (text == nullptr)
+            return false;
+        for (const char* p = text; *p != '\0'; ++p)
+        {
+            if (*p == '*' || *p == '?')
+                return true;
+        }
+        return false;
+    }
+
+    bool IsSimpleTypeKey(const KeySpec& key)
+    {
+        return key.methodPattern == nullptr &&
+               key.signature == nullptr &&
+               key.assembly == nullptr &&
+               !key.typeWildcard &&
+               !key.methodWildcard;
+    }
+
+    void FreeKeySpec(KeySpec* pKey)
+    {
+        if (pKey == nullptr)
+            return;
+        free(pKey->raw);
+        free(pKey->typePattern);
+        free(pKey->methodPattern);
+        free(pKey->signature);
+        free(pKey->assembly);
+        memset(pKey, 0, sizeof(*pKey));
+    }
+
+    bool ParseKeySpec(const char* text, KeySpec* pKey)
+    {
+        if (text == nullptr || pKey == nullptr)
+            return false;
+        memset(pKey, 0, sizeof(*pKey));
+
+        const char* start = text;
+        const char* end = text + strlen(text);
+        while (start < end && IsAsciiSpace(*start))
+            ++start;
+        while (end > start && IsAsciiSpace(end[-1]))
+            --end;
+        if (start == end)
+            return false;
+
+        pKey->raw = DuplicateString(start, static_cast<size_t>(end - start));
+        if (pKey->raw == nullptr)
+            return false;
+
+        // Find a top-level comma (outside parentheses and generic argument brackets).
+        // It separates an optional assembly simple name qualifier at the end.
+        int parenDepth = 0;
+        int angleDepth = 0;
+        const char* comma = nullptr;
+        for (const char* p = start; p < end; ++p)
+        {
+            char c = *p;
+            if (c == '(')
+            {
+                ++parenDepth;
+            }
+            else if (c == ')')
+            {
+                if (parenDepth == 0)
+                {
+                    FreeKeySpec(pKey);
+                    return false;
+                }
+                --parenDepth;
+            }
+            else if (c == '<')
+            {
+                ++angleDepth;
+            }
+            else if (c == '>')
+            {
+                if (angleDepth == 0)
+                {
+                    FreeKeySpec(pKey);
+                    return false;
+                }
+                --angleDepth;
+            }
+            else if (c == ',' && parenDepth == 0 && angleDepth == 0)
+            {
+                if (comma != nullptr)
+                {
+                    FreeKeySpec(pKey);
+                    return false;
+                }
+                comma = p;
+            }
+        }
+        if (parenDepth != 0 || angleDepth != 0)
+        {
+            FreeKeySpec(pKey);
+            return false;
+        }
+
+        const char* targetEnd = end;
+        if (comma != nullptr)
+        {
+            const char* assemblyStart = comma + 1;
+            const char* assemblyEnd = end;
+            while (assemblyStart < assemblyEnd && IsAsciiSpace(*assemblyStart))
+                ++assemblyStart;
+            while (assemblyEnd > assemblyStart && IsAsciiSpace(assemblyEnd[-1]))
+                --assemblyEnd;
+            // Accept an optional .dll suffix and compare against simple assembly names.
+            if (assemblyEnd - assemblyStart > 4)
+            {
+                const char* suffix = assemblyEnd - 4;
+                if (suffix[0] == '.' &&
+                    (suffix[1] == 'd' || suffix[1] == 'D') &&
+                    (suffix[2] == 'l' || suffix[2] == 'L') &&
+                    (suffix[3] == 'l' || suffix[3] == 'L'))
+                {
+                    assemblyEnd = suffix;
+                }
+            }
+            if (assemblyStart == assemblyEnd)
+            {
+                FreeKeySpec(pKey);
+                return false;
+            }
+            pKey->assembly = DuplicateString(assemblyStart, static_cast<size_t>(assemblyEnd - assemblyStart));
+            if (pKey->assembly == nullptr)
+            {
+                FreeKeySpec(pKey);
+                return false;
+            }
+            targetEnd = comma;
+        }
+
+        // Extract an optional parameter list: Method(Type1,Type2).
+        const char* openParen = nullptr;
+        for (const char* p = start; p < targetEnd; ++p)
+        {
+            if (*p == '(')
+            {
+                openParen = p;
+                break;
+            }
+        }
+
+        const char* methodEnd = targetEnd;
+        if (openParen != nullptr)
+        {
+            if (targetEnd - openParen < 2 || targetEnd[-1] != ')')
+            {
+                FreeKeySpec(pKey);
+                return false;
+            }
+
+            const char* contentStart = openParen + 1;
+            const char* contentEnd = targetEnd - 1;
+            char* signature = static_cast<char*>(malloc(static_cast<size_t>(contentEnd - contentStart) + 3));
+            if (signature == nullptr)
+            {
+                FreeKeySpec(pKey);
+                return false;
+            }
+            size_t signatureLength = 0;
+            signature[signatureLength++] = '(';
+            for (const char* p = contentStart; p < contentEnd; ++p)
+            {
+                char c = *p;
+                if (c == '(' || c == ')')
+                {
+                    free(signature);
+                    FreeKeySpec(pKey);
+                    return false;
+                }
+                if (IsAsciiSpace(c))
+                    continue;
+                signature[signatureLength++] = c;
+            }
+            signature[signatureLength++] = ')';
+            signature[signatureLength] = '\0';
+            pKey->signature = signature;
+            methodEnd = openParen;
+        }
+
+        // Split an optional Type:Method separator (outside generic argument brackets).
+        const char* colon = nullptr;
+        angleDepth = 0;
+        for (const char* p = start; p < methodEnd; ++p)
+        {
+            char c = *p;
+            if (c == '<')
+                ++angleDepth;
+            else if (c == '>')
+            {
+                if (angleDepth == 0)
+                {
+                    FreeKeySpec(pKey);
+                    return false;
+                }
+                --angleDepth;
+            }
+            else if (c == ':' && angleDepth == 0)
+            {
+                if (colon != nullptr)
+                {
+                    FreeKeySpec(pKey);
+                    return false;
+                }
+                colon = p;
+            }
+        }
+        if (angleDepth != 0)
+        {
+            FreeKeySpec(pKey);
+            return false;
+        }
+
+        const char* typeStart = start;
+        const char* typeEnd = methodEnd;
+        const char* methodStart = nullptr;
+        const char* methodStop = nullptr;
+        if (colon != nullptr)
+        {
+            typeEnd = colon;
+            methodStart = colon + 1;
+            methodStop = methodEnd;
+            while (methodStart < methodStop && IsAsciiSpace(*methodStart))
+                ++methodStart;
+            while (methodStop > methodStart && IsAsciiSpace(methodStop[-1]))
+                --methodStop;
+            if (methodStart == methodStop)
+            {
+                FreeKeySpec(pKey);
+                return false;
+            }
+        }
+
+        pKey->typePattern = DuplicateTrimmedString(typeStart, typeEnd);
+        if (pKey->typePattern == nullptr)
+        {
+            FreeKeySpec(pKey);
+            return false;
+        }
+        if (colon != nullptr)
+        {
+            pKey->methodPattern = DuplicateTrimmedString(methodStart, methodStop);
+            if (pKey->methodPattern == nullptr)
+            {
+                FreeKeySpec(pKey);
+                return false;
+            }
+        }
+        if (pKey->signature != nullptr && colon == nullptr)
+        {
+            FreeKeySpec(pKey);
+            return false;
+        }
+
+        pKey->typeWildcard = ContainsWildcard(pKey->typePattern);
+        pKey->methodWildcard = ContainsWildcard(pKey->methodPattern);
+        int specificity = 0;
+        if (pKey->methodPattern != nullptr)
+            specificity += 16;
+        if (pKey->signature != nullptr)
+            specificity += 4;
+        if (pKey->assembly != nullptr)
+            specificity += 2;
+        if (!pKey->typeWildcard && !pKey->methodWildcard)
+            specificity += 1;
+        pKey->specificity = specificity;
+        return true;
+    }
+
+    bool EqualsIgnoreCaseAscii(const char* a, const char* b)
+    {
+        if (a == nullptr || b == nullptr)
+            return false;
+        while (*a != '\0' && *b != '\0')
+        {
+            char ca = *a++;
+            char cb = *b++;
+            if (ca >= 'A' && ca <= 'Z')
+                ca = static_cast<char>(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z')
+                cb = static_cast<char>(cb - 'A' + 'a');
+            if (ca != cb)
+                return false;
+        }
+        return *a == *b;
+    }
+
+    bool WildcardMatch(const char* pattern, const char* text)
+    {
+        if (pattern == nullptr || text == nullptr)
+            return false;
+        const char* p = pattern;
+        const char* t = text;
+        const char* star = nullptr;
+        const char* match = nullptr;
+        while (*t != '\0')
+        {
+            if (*p == '?' || *p == *t)
+            {
+                ++p;
+                ++t;
+            }
+            else if (*p == '*')
+            {
+                star = p++;
+                match = t;
+            }
+            else if (star != nullptr)
+            {
+                p = star + 1;
+                t = ++match;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        while (*p == '*')
+            ++p;
+        return *p == '\0';
     }
 
     const rapidjson::Value* FindMemberValue(const rapidjson::Value& obj, const char* name)
@@ -562,7 +878,7 @@ namespace
     {
         if (entry == nullptr)
             return;
-        free(entry->name);
+        FreeKeySpec(&entry->key);
         free(entry->blocks);
         if (entry->devirt != nullptr)
         {
@@ -581,9 +897,9 @@ namespace
             size_t unique = 0;
             for (size_t i = 0; i < count; ++i)
             {
-                if (unique > 0 && strcmp(entries[unique - 1].name, entries[i].name) == 0)
+                if (unique > 0 && strcmp(entries[unique - 1].key.raw, entries[i].key.raw) == 0)
                 {
-                    free(entries[unique - 1].name);
+                    FreeKeySpec(&entries[unique - 1].key);
                     entries[unique - 1] = entries[i];
                 }
                 else
@@ -605,7 +921,7 @@ namespace
             size_t unique = 0;
             for (size_t i = 0; i < count; ++i)
             {
-                if (unique > 0 && strcmp(entries[unique - 1].name, entries[i].name) == 0)
+                if (unique > 0 && strcmp(entries[unique - 1].key.raw, entries[i].key.raw) == 0)
                 {
                     FreeMethodHintContents(&entries[unique - 1]);
                     entries[unique - 1] = entries[i];
@@ -657,12 +973,24 @@ namespace
             if (!hasTier1 && !hasInlineBoost)
                 continue;
 
-            char* nameCopy = DuplicateString(key, it->name.GetStringLength());
-            if (nameCopy == nullptr)
+            KeySpec parsedKey;
+            if (!ParseKeySpec(key, &parsedKey))
+            {
+                fprintf(stderr, "NacreCraft.Runtime: %s: ignoring invalid type key '%s'\n", fileLabel, key);
                 continue;
+            }
+            if (parsedKey.methodPattern != nullptr || parsedKey.signature != nullptr)
+            {
+                fprintf(stderr,
+                        "NacreCraft.Runtime: %s: type entry '%s' must not name a method; use 'methods'\n",
+                        fileLabel,
+                        key);
+                FreeKeySpec(&parsedKey);
+                continue;
+            }
 
             JitTypeHintEntry& entry = entries[count];
-            entry.name = nameCopy;
+            entry.key = parsedKey;
             entry.hasTier1 = hasTier1;
             entry.tier1 = tier1;
             entry.hasInlineBoost = hasInlineBoost;
@@ -674,6 +1002,12 @@ namespace
         SortAndDedupTypeHints(entries, &count);
         s_jitTypeHints.entries = entries;
         s_jitTypeHints.count = count;
+        s_jitTypeHints.advanced = false;
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (entries[i].key.assembly != nullptr || entries[i].key.typeWildcard)
+                s_jitTypeHints.advanced = true;
+        }
     }
 
     void ParseJitMethodHints(const rapidjson::Value& methodsObject, const char* fileLabel)
@@ -902,9 +1236,23 @@ namespace
             if (!hasTier1 && !hasInlineBoost && !precompile && blockCount == 0 && devirtCount == 0)
                 continue;
 
-            char* nameCopy = DuplicateString(key, it->name.GetStringLength());
-            if (nameCopy == nullptr)
+            KeySpec parsedKey;
+            if (!ParseKeySpec(key, &parsedKey))
             {
+                fprintf(stderr, "NacreCraft.Runtime: %s: ignoring invalid method key '%s'\n", fileLabel, key);
+                for (size_t i = 0; i < devirtCount; ++i)
+                    free(const_cast<char*>(devirt[i].typeName));
+                free(devirt);
+                free(blocks);
+                continue;
+            }
+            if (parsedKey.methodPattern == nullptr)
+            {
+                fprintf(stderr,
+                        "NacreCraft.Runtime: %s: method entry '%s' must use 'Type:Method'\n",
+                        fileLabel,
+                        key);
+                FreeKeySpec(&parsedKey);
                 for (size_t i = 0; i < devirtCount; ++i)
                     free(const_cast<char*>(devirt[i].typeName));
                 free(devirt);
@@ -913,7 +1261,7 @@ namespace
             }
 
             JitMethodHintEntry& entry = entries[count];
-            entry.name = nameCopy;
+            entry.key = parsedKey;
             entry.hasTier1 = hasTier1;
             entry.tier1 = tier1;
             entry.precompile = precompile;
@@ -930,11 +1278,21 @@ namespace
         SortAndDedupMethodHints(entries, &count);
         s_jitMethodHints.entries = entries;
         s_jitMethodHints.count = count;
+        s_jitMethodHints.advanced = false;
+        s_jitMethodHints.hasSignatureKeys = false;
+        for (size_t i = 0; i < count; ++i)
+        {
+            const KeySpec& key = entries[i].key;
+            if (key.assembly != nullptr || key.typeWildcard || key.methodWildcard || key.signature != nullptr)
+                s_jitMethodHints.advanced = true;
+            if (key.signature != nullptr)
+                s_jitMethodHints.hasSignatureKeys = true;
+        }
 
         size_t precompileCount = 0;
         for (size_t i = 0; i < count; ++i)
         {
-            if (entries[i].precompile && entries[i].name != nullptr)
+            if (entries[i].precompile && entries[i].key.raw != nullptr)
                 ++precompileCount;
         }
         if (precompileCount > 0)
@@ -945,8 +1303,8 @@ namespace
                 size_t keyIndex = 0;
                 for (size_t i = 0; i < count; ++i)
                 {
-                    if (entries[i].precompile && entries[i].name != nullptr)
-                        keys[keyIndex++] = entries[i].name;
+                    if (entries[i].precompile && entries[i].key.raw != nullptr)
+                        keys[keyIndex++] = entries[i].key.raw;
                 }
                 s_precompileMethodKeys = keys;
                 s_precompileMethodKeyCount = keyIndex;
@@ -1246,17 +1604,60 @@ void NCProfileConfig::Initialize()
         s_runtimeOptEnabled = false;
     }
 
-    SString appBase;
-    if (!HostInformation::GetProperty("APP_CONTEXT_BASE_DIRECTORY", appBase))
+    StackSString basePath;
+    bool haveBase = false;
+
+    const char* configDirEnv = getenv("NC_CONFIG_DIR");
+    if (configDirEnv != nullptr && configDirEnv[0] != '\0')
     {
-        Trace("APP_CONTEXT_BASE_DIRECTORY unavailable; profile config disabled\n");
-        return;
+        basePath.SetUTF8(configDirEnv);
+        haveBase = basePath.GetCount() != 0;
+        if (haveBase)
+            Trace("using config directory from NC_CONFIG_DIR\n");
     }
 
-    StackSString basePath;
-    basePath.Set(appBase.GetUnicode());
-    if (basePath.GetCount() == 0)
+    if (!haveBase)
+    {
+        SString appBase;
+        if (HostInformation::GetProperty("APP_CONTEXT_BASE_DIRECTORY", appBase) && appBase.GetCount() != 0)
+        {
+            basePath.Set(appBase.GetUnicode());
+            haveBase = basePath.GetCount() != 0;
+        }
+    }
+
+    if (!haveBase)
+    {
+        PathString exePath;
+        if (WszGetModuleFileName(NULL, exePath) != 0 && exePath.GetCount() != 0)
+        {
+            SString::Iterator lastSep = exePath.End();
+            bool foundSeparator = false;
+            for (SString::Iterator it = exePath.Begin(); it != exePath.End(); ++it)
+            {
+                WCHAR c = *it;
+                if (c == static_cast<WCHAR>('/') || c == static_cast<WCHAR>('\\'))
+                {
+                    lastSep = it;
+                    foundSeparator = true;
+                }
+            }
+            if (foundSeparator)
+                exePath.Truncate(lastSep);
+            if (exePath.GetCount() != 0)
+            {
+                basePath.Set(exePath.GetUnicode());
+                haveBase = true;
+                Trace("APP_CONTEXT_BASE_DIRECTORY unavailable; using executable directory for profile config\n");
+            }
+        }
+    }
+
+    if (!haveBase)
+    {
+        Trace("config directory unavailable; profile config disabled\n");
         return;
+    }
 
     WCHAR lastChar = basePath.GetUnicode()[basePath.GetCount() - 1];
     if (lastChar != static_cast<WCHAR>('/') && lastChar != static_cast<WCHAR>('\\'))
@@ -1265,11 +1666,11 @@ void NCProfileConfig::Initialize()
     StackSString path;
     path.Set(basePath.GetUnicode());
     path.Append(W("nacre-tiering.json"));
-    ParseWeightsFile(path, "nacre-tiering.json", kTierMinMilli, kTierMaxMilli, &s_tieringTable, &s_disableTieringDelay);
+    ParseWeightsFile(path, "nacre-tiering.json", kTierMinMilli, kTierMaxMilli, &s_tieringTable);
 
     path.Set(basePath.GetUnicode());
     path.Append(W("nacre-pgo.json"));
-    ParseWeightsFile(path, "nacre-pgo.json", kPgoMinMilli, kPgoMaxMilli, &s_pgoTable, nullptr);
+    ParseWeightsFile(path, "nacre-pgo.json", kPgoMinMilli, kPgoMaxMilli, &s_pgoTable);
 
     if (s_staticOptEnabled)
     {
@@ -1293,13 +1694,20 @@ void NCProfileConfig::Initialize()
         Trace("runtime presets disabled (NC_RUNTIME_OPT=0)\n");
     }
 
-    Trace("loaded tiering=%u entries pgo=%u entries jitTypes=%u jitMethods=%u precompile=%u disableTieringDelay=%d staticOpt=%d gcBool=%u gcInt=%u tpMin=%d tpMax=%d runtimeOpt=%d\n",
+    size_t tieringFastCount = 0;
+    for (size_t i = 0; i < s_tieringTable.count; ++i)
+    {
+        if (s_tieringTable.entries[i].weightMilli > kDefaultWeightMilli)
+            ++tieringFastCount;
+    }
+
+    Trace("loaded tiering=%u entries pgo=%u entries jitTypes=%u jitMethods=%u precompile=%u tieringFast=%u staticOpt=%d gcBool=%u gcInt=%u tpMin=%d tpMax=%d runtimeOpt=%d\n",
           static_cast<unsigned>(s_tieringTable.count),
           static_cast<unsigned>(s_pgoTable.count),
           static_cast<unsigned>(s_jitTypeHints.count),
           static_cast<unsigned>(s_jitMethodHints.count),
           static_cast<unsigned>(s_precompileMethodKeyCount),
-          s_disableTieringDelay ? 1 : 0,
+          static_cast<unsigned>(tieringFastCount),
           s_staticOptEnabled ? 1 : 0,
           static_cast<unsigned>(s_gcBoolOverrideCount),
           static_cast<unsigned>(s_gcIntOverrideCount),
@@ -1318,9 +1726,16 @@ bool NCProfileConfig::HasPgoWeights()
     return s_pgoTable.count != 0;
 }
 
-bool NCProfileConfig::ShouldDisableTieringDelay()
+MethodDesc* NCProfileConfig::SetCurrentJitMethod(MethodDesc* pMethodDesc)
 {
-    return s_disableTieringDelay;
+    MethodDesc* previous = t_currentJitMethod;
+    t_currentJitMethod = pMethodDesc;
+    return previous;
+}
+
+MethodDesc* NCProfileConfig::GetCurrentJitMethod()
+{
+    return t_currentJitMethod;
 }
 
 bool NCProfileConfig::TraceEnabled()
@@ -1450,14 +1865,647 @@ bool NCProfileConfig::GetCanonicalMethodName(MethodDesc* pMethodDesc, char* buff
     return true;
 }
 
+namespace
+{
+    struct SigNameWriter
+    {
+        char* buffer;
+        size_t bufferSize;
+        size_t pos;
+    };
+
+    bool SigAppend(SigNameWriter& writer, const char* text)
+    {
+        if (text == nullptr)
+            return true;
+        size_t length = strlen(text);
+        if (writer.pos + length >= writer.bufferSize)
+            return false;
+        memcpy(writer.buffer + writer.pos, text, length);
+        writer.pos += length;
+        writer.buffer[writer.pos] = '\0';
+        return true;
+    }
+
+    bool SigAppendChar(SigNameWriter& writer, char c)
+    {
+        if (writer.pos + 1 >= writer.bufferSize)
+            return false;
+        writer.buffer[writer.pos++] = c;
+        writer.buffer[writer.pos] = '\0';
+        return true;
+    }
+
+    bool SigAppendUInt(SigNameWriter& writer, unsigned int value)
+    {
+        char tmp[16];
+        int length = snprintf(tmp, sizeof(tmp), "%u", value);
+        if (length <= 0 || static_cast<size_t>(length) >= sizeof(tmp))
+            return false;
+        return SigAppend(writer, tmp);
+    }
+
+    bool AppendSigTypeDefOrRefName(IMDInternalImport* pImport, mdToken token, SigNameWriter& writer)
+    {
+        if (pImport == nullptr)
+            return false;
+        if (TypeFromToken(token) == mdtTypeDef)
+        {
+            mdTypeDef chain[32];
+            size_t depth = 0;
+            mdTypeDef current = token;
+            while (true)
+            {
+                if (depth >= sizeof(chain) / sizeof(chain[0]))
+                    return false;
+                chain[depth++] = current;
+                DWORD attributes = 0;
+                if (FAILED(pImport->GetTypeDefProps(current, &attributes, NULL)))
+                    return false;
+                if (!IsTdNested(attributes))
+                    break;
+                mdTypeDef enclosing = 0;
+                if (FAILED(pImport->GetNestedClassProps(current, &enclosing)))
+                    return false;
+                current = enclosing;
+            }
+            for (size_t i = depth; i > 0; --i)
+            {
+                LPCUTF8 name = nullptr;
+                LPCUTF8 nameSpace = nullptr;
+                if (FAILED(pImport->GetNameOfTypeDef(chain[i - 1], &name, &nameSpace)) ||
+                    name == nullptr || name[0] == '\0')
+                {
+                    return false;
+                }
+                if (i == depth)
+                {
+                    if (nameSpace != nullptr && nameSpace[0] != '\0')
+                    {
+                        if (!SigAppend(writer, nameSpace) || !SigAppendChar(writer, '.'))
+                            return false;
+                    }
+                }
+                else if (!SigAppendChar(writer, '+'))
+                {
+                    return false;
+                }
+                if (!SigAppend(writer, name))
+                    return false;
+            }
+            return true;
+        }
+        if (TypeFromToken(token) == mdtTypeRef)
+        {
+            mdTypeRef chain[32];
+            size_t depth = 1;
+            chain[0] = token;
+            mdTypeRef current = token;
+            while (depth < sizeof(chain) / sizeof(chain[0]))
+            {
+                mdToken scope = mdTokenNil;
+                if (FAILED(pImport->GetResolutionScopeOfTypeRef(current, &scope)))
+                    break;
+                if (TypeFromToken(scope) != mdtTypeRef)
+                    break;
+                current = scope;
+                chain[depth++] = current;
+            }
+            for (size_t i = depth; i > 0; --i)
+            {
+                LPCUTF8 name = nullptr;
+                LPCUTF8 nameSpace = nullptr;
+                if (FAILED(pImport->GetNameOfTypeRef(chain[i - 1], &nameSpace, &name)) ||
+                    name == nullptr || name[0] == '\0')
+                {
+                    return false;
+                }
+                if (i == depth)
+                {
+                    if (nameSpace != nullptr && nameSpace[0] != '\0')
+                    {
+                        if (!SigAppend(writer, nameSpace) || !SigAppendChar(writer, '.'))
+                            return false;
+                    }
+                }
+                else if (!SigAppendChar(writer, '+'))
+                {
+                    return false;
+                }
+                if (!SigAppend(writer, name))
+                    return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool AppendSigType(IMDInternalImport* pImport, SigParser& parser, SigNameWriter& writer, int depth)
+    {
+        if (depth > 16)
+            return false;
+        CorElementType elementType;
+        if (FAILED(parser.GetElemType(&elementType)))
+            return false;
+        switch (elementType)
+        {
+        case ELEMENT_TYPE_VOID: return SigAppend(writer, "System.Void");
+        case ELEMENT_TYPE_BOOLEAN: return SigAppend(writer, "System.Boolean");
+        case ELEMENT_TYPE_CHAR: return SigAppend(writer, "System.Char");
+        case ELEMENT_TYPE_I1: return SigAppend(writer, "System.SByte");
+        case ELEMENT_TYPE_U1: return SigAppend(writer, "System.Byte");
+        case ELEMENT_TYPE_I2: return SigAppend(writer, "System.Int16");
+        case ELEMENT_TYPE_U2: return SigAppend(writer, "System.UInt16");
+        case ELEMENT_TYPE_I4: return SigAppend(writer, "System.Int32");
+        case ELEMENT_TYPE_U4: return SigAppend(writer, "System.UInt32");
+        case ELEMENT_TYPE_I8: return SigAppend(writer, "System.Int64");
+        case ELEMENT_TYPE_U8: return SigAppend(writer, "System.UInt64");
+        case ELEMENT_TYPE_R4: return SigAppend(writer, "System.Single");
+        case ELEMENT_TYPE_R8: return SigAppend(writer, "System.Double");
+        case ELEMENT_TYPE_I: return SigAppend(writer, "System.IntPtr");
+        case ELEMENT_TYPE_U: return SigAppend(writer, "System.UIntPtr");
+        case ELEMENT_TYPE_STRING: return SigAppend(writer, "System.String");
+        case ELEMENT_TYPE_OBJECT: return SigAppend(writer, "System.Object");
+        case ELEMENT_TYPE_TYPEDBYREF: return SigAppend(writer, "System.TypedReference");
+        case ELEMENT_TYPE_CLASS:
+        case ELEMENT_TYPE_VALUETYPE:
+        {
+            mdToken token = mdTokenNil;
+            if (FAILED(parser.GetToken(&token)))
+                return false;
+            return AppendSigTypeDefOrRefName(pImport, token, writer);
+        }
+        case ELEMENT_TYPE_GENERICINST:
+        {
+            CorElementType inner;
+            if (FAILED(parser.GetElemType(&inner)) ||
+                (inner != ELEMENT_TYPE_CLASS && inner != ELEMENT_TYPE_VALUETYPE))
+            {
+                return false;
+            }
+            mdToken token = mdTokenNil;
+            if (FAILED(parser.GetToken(&token)))
+                return false;
+            if (!AppendSigTypeDefOrRefName(pImport, token, writer))
+                return false;
+            uint32_t argCount = 0;
+            if (FAILED(parser.GetData(&argCount)) || argCount == 0 || argCount > 64)
+                return false;
+            if (!SigAppendChar(writer, '<'))
+                return false;
+            for (uint32_t i = 0; i < argCount; ++i)
+            {
+                if (i != 0 && !SigAppendChar(writer, ','))
+                    return false;
+                if (!AppendSigType(pImport, parser, writer, depth + 1))
+                    return false;
+            }
+            return SigAppendChar(writer, '>');
+        }
+        case ELEMENT_TYPE_SZARRAY:
+        {
+            if (!AppendSigType(pImport, parser, writer, depth + 1))
+                return false;
+            return SigAppend(writer, "[]");
+        }
+        case ELEMENT_TYPE_ARRAY:
+        {
+            if (!AppendSigType(pImport, parser, writer, depth + 1))
+                return false;
+            uint32_t rank = 0;
+            if (FAILED(parser.GetData(&rank)) || rank == 0 || rank > 64)
+                return false;
+            uint32_t numSizes = 0;
+            if (FAILED(parser.GetData(&numSizes)))
+                return false;
+            for (uint32_t i = 0; i < numSizes; ++i)
+            {
+                uint32_t size = 0;
+                if (FAILED(parser.GetData(&size)))
+                    return false;
+            }
+            uint32_t numLoBounds = 0;
+            if (FAILED(parser.GetData(&numLoBounds)))
+                return false;
+            for (uint32_t i = 0; i < numLoBounds; ++i)
+            {
+                uint32_t loBound = 0;
+                if (FAILED(parser.GetData(&loBound)))
+                    return false;
+            }
+            if (!SigAppendChar(writer, '['))
+                return false;
+            for (uint32_t i = 1; i < rank; ++i)
+            {
+                if (!SigAppendChar(writer, ','))
+                    return false;
+            }
+            return SigAppendChar(writer, ']');
+        }
+        case ELEMENT_TYPE_BYREF:
+        {
+            if (!AppendSigType(pImport, parser, writer, depth + 1))
+                return false;
+            return SigAppendChar(writer, '&');
+        }
+        case ELEMENT_TYPE_PTR:
+        {
+            if (!AppendSigType(pImport, parser, writer, depth + 1))
+                return false;
+            return SigAppendChar(writer, '*');
+        }
+        case ELEMENT_TYPE_VAR:
+        case ELEMENT_TYPE_MVAR:
+        {
+            uint32_t index = 0;
+            if (FAILED(parser.GetData(&index)))
+                return false;
+            return SigAppend(writer, elementType == ELEMENT_TYPE_VAR ? "!" : "!!") &&
+                   SigAppendUInt(writer, index);
+        }
+        default:
+            return false;
+        }
+    }
+}
+
+bool NCProfileConfig::GetCanonicalMethodSignature(MethodDesc* pMethodDesc, char* buffer, size_t bufferSize)
+{
+    WRAPPER_NO_CONTRACT;
+
+    if (pMethodDesc == nullptr || buffer == nullptr || bufferSize == 0)
+        return false;
+    buffer[0] = '\0';
+
+    if (pMethodDesc->IsDynamicMethod())
+        return false;
+
+    Module* pModule = pMethodDesc->GetModule();
+    if (pModule == nullptr)
+        return false;
+    IMDInternalImport* pImport = pModule->GetMDImport();
+    if (pImport == nullptr)
+        return false;
+
+    PCCOR_SIGNATURE pSig = nullptr;
+    DWORD cSig = 0;
+    pMethodDesc->GetSig(&pSig, &cSig);
+    if (pSig == nullptr || cSig == 0)
+        return false;
+
+    SigParser parser(pSig, cSig);
+    uint32_t callConvInfo = 0;
+    if (FAILED(parser.GetCallingConvInfo(&callConvInfo)))
+        return false;
+    if ((callConvInfo & IMAGE_CEE_CS_CALLCONV_GENERIC) != 0)
+    {
+        uint32_t genericParamCount = 0;
+        if (FAILED(parser.GetData(&genericParamCount)))
+            return false;
+    }
+    uint32_t argCount = 0;
+    if (FAILED(parser.GetData(&argCount)) || argCount > 1024)
+        return false;
+
+    SigNameWriter writer{buffer, bufferSize, 0};
+    // Format and discard the return type; configured signatures contain parameter types only.
+    if (!AppendSigType(pImport, parser, writer, 0))
+        return false;
+    writer.pos = 0;
+    buffer[0] = '\0';
+    if (!SigAppendChar(writer, '('))
+        return false;
+    for (uint32_t i = 0; i < argCount; ++i)
+    {
+        if (i != 0 && !SigAppendChar(writer, ','))
+            return false;
+        if (!AppendSigType(pImport, parser, writer, 0))
+            return false;
+    }
+    return SigAppendChar(writer, ')');
+}
+
+namespace
+{
+    const int kNcHintTier1 = 1;
+    const int kNcHintInlineBoost = 2;
+    const int kNcHintStaticProfile = 4;
+
+    struct RuntimeNameInfo
+    {
+        const char* typeName;
+        const char* methodName;
+        const char* signature;
+        const char* assemblyName;
+    };
+
+    bool KeyMatchesNames(const KeySpec& key, const RuntimeNameInfo& info)
+    {
+        if (key.assembly != nullptr)
+        {
+            if (info.assemblyName == nullptr || !EqualsIgnoreCaseAscii(key.assembly, info.assemblyName))
+                return false;
+        }
+        if (info.typeName == nullptr)
+            return false;
+        if (key.typeWildcard)
+        {
+            if (!WildcardMatch(key.typePattern, info.typeName))
+                return false;
+        }
+        else if (strcmp(key.typePattern, info.typeName) != 0)
+        {
+            return false;
+        }
+        if (key.methodPattern != nullptr)
+        {
+            if (info.methodName == nullptr)
+                return false;
+            if (key.methodWildcard)
+            {
+                if (!WildcardMatch(key.methodPattern, info.methodName))
+                    return false;
+            }
+            else if (strcmp(key.methodPattern, info.methodName) != 0)
+            {
+                return false;
+            }
+            if (key.signature != nullptr)
+            {
+                if (info.signature == nullptr || strcmp(key.signature, info.signature) != 0)
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    bool BuildRuntimeNameInfo(MethodDesc* pMethodDesc,
+                              bool needMethod,
+                              bool needSignature,
+                              char* typeBuffer,
+                              size_t typeBufferSize,
+                              char* signatureBuffer,
+                              size_t signatureBufferSize,
+                              RuntimeNameInfo* pInfo)
+    {
+        if (pMethodDesc == nullptr || pInfo == nullptr)
+            return false;
+        if (!NCProfileConfig::GetCanonicalTypeName(pMethodDesc, typeBuffer, typeBufferSize))
+            return false;
+        pInfo->typeName = typeBuffer;
+        pInfo->methodName = needMethod ? pMethodDesc->GetName() : nullptr;
+        pInfo->signature = nullptr;
+        if (needSignature && signatureBuffer != nullptr && signatureBufferSize != 0 &&
+            NCProfileConfig::GetCanonicalMethodSignature(pMethodDesc, signatureBuffer, signatureBufferSize))
+        {
+            pInfo->signature = signatureBuffer;
+        }
+        Assembly* pAssembly = pMethodDesc->GetAssembly();
+        pInfo->assemblyName = (pAssembly != nullptr) ? pAssembly->GetSimpleName() : nullptr;
+        return true;
+    }
+
+    int LookupLegacyWeightTable(const WeightTable& table, const char* typeName)
+    {
+        if (table.count == 0 || typeName == nullptr)
+            return 0;
+        size_t lo = 0;
+        size_t hi = table.count;
+        while (lo < hi)
+        {
+            size_t mid = lo + (hi - lo) / 2;
+            int cmp = strcmp(typeName, table.entries[mid].key.raw);
+            if (cmp == 0)
+                return table.entries[mid].weightMilli;
+            if (cmp < 0)
+                hi = mid;
+            else
+                lo = mid + 1;
+        }
+        return 0;
+    }
+
+    int LookupWeightTableForInfo(const WeightTable& table, const RuntimeNameInfo& info)
+    {
+        if (table.count == 0)
+            return 0;
+        const WeightEntry* best = nullptr;
+        for (size_t i = 0; i < table.count; ++i)
+        {
+            const WeightEntry& entry = table.entries[i];
+            if (!KeyMatchesNames(entry.key, info))
+                continue;
+            if (best == nullptr ||
+                entry.key.specificity > best->key.specificity ||
+                (entry.key.specificity == best->key.specificity && entry.order > best->order))
+            {
+                best = &entry;
+            }
+        }
+        return (best != nullptr) ? best->weightMilli : 0;
+    }
+
+    int LookupWeightForMethod(const WeightTable& table, MethodDesc* pMethodDesc)
+    {
+        if (table.count == 0 || pMethodDesc == nullptr)
+            return 0;
+
+        char typeBuffer[kMaxTypeNameLength];
+        if (!table.advanced)
+        {
+            if (!NCProfileConfig::GetCanonicalTypeName(pMethodDesc, typeBuffer, sizeof(typeBuffer)))
+                return 0;
+            return LookupLegacyWeightTable(table, typeBuffer);
+        }
+
+        char signatureBuffer[kMaxMethodSignatureLength];
+        RuntimeNameInfo info = {};
+        if (!BuildRuntimeNameInfo(pMethodDesc, true, table.hasSignatureKeys,
+                                  typeBuffer, sizeof(typeBuffer),
+                                  signatureBuffer, sizeof(signatureBuffer),
+                                  &info))
+        {
+            return 0;
+        }
+        return LookupWeightTableForInfo(table, info);
+    }
+
+    int LookupWeightForTypeName(const WeightTable& table, const char* typeName)
+    {
+        if (table.count == 0 || typeName == nullptr)
+            return 0;
+        if (!table.advanced)
+            return LookupLegacyWeightTable(table, typeName);
+        RuntimeNameInfo info = {};
+        info.typeName = typeName;
+        return LookupWeightTableForInfo(table, info);
+    }
+
+    bool MethodHintHasField(const JitMethodHintEntry& entry, int fieldMask)
+    {
+        if ((fieldMask & kNcHintTier1) != 0 && entry.hasTier1)
+            return true;
+        if ((fieldMask & kNcHintInlineBoost) != 0 && entry.hasInlineBoost)
+            return true;
+        if ((fieldMask & kNcHintStaticProfile) != 0 && (entry.blockCount != 0 || entry.devirtCount != 0))
+            return true;
+        return false;
+    }
+
+    bool TypeHintHasField(const JitTypeHintEntry& entry, int fieldMask)
+    {
+        if ((fieldMask & kNcHintTier1) != 0 && entry.hasTier1)
+            return true;
+        if ((fieldMask & kNcHintInlineBoost) != 0 && entry.hasInlineBoost)
+            return true;
+        return false;
+    }
+
+    const JitMethodHintEntry* LookupLegacyMethodHint(const char* methodName, int fieldMask)
+    {
+        if (s_jitMethodHints.count == 0 || methodName == nullptr)
+            return nullptr;
+        size_t lo = 0;
+        size_t hi = s_jitMethodHints.count;
+        while (lo < hi)
+        {
+            size_t mid = lo + (hi - lo) / 2;
+            int cmp = strcmp(methodName, s_jitMethodHints.entries[mid].key.raw);
+            if (cmp == 0)
+            {
+                const JitMethodHintEntry* entry = &s_jitMethodHints.entries[mid];
+                return MethodHintHasField(*entry, fieldMask) ? entry : nullptr;
+            }
+            if (cmp < 0)
+                hi = mid;
+            else
+                lo = mid + 1;
+        }
+        return nullptr;
+    }
+
+    const JitTypeHintEntry* LookupLegacyTypeHint(const char* typeName, int fieldMask)
+    {
+        if (s_jitTypeHints.count == 0 || typeName == nullptr)
+            return nullptr;
+        size_t lo = 0;
+        size_t hi = s_jitTypeHints.count;
+        while (lo < hi)
+        {
+            size_t mid = lo + (hi - lo) / 2;
+            int cmp = strcmp(typeName, s_jitTypeHints.entries[mid].key.raw);
+            if (cmp == 0)
+            {
+                const JitTypeHintEntry* entry = &s_jitTypeHints.entries[mid];
+                return TypeHintHasField(*entry, fieldMask) ? entry : nullptr;
+            }
+            if (cmp < 0)
+                hi = mid;
+            else
+                lo = mid + 1;
+        }
+        return nullptr;
+    }
+
+    const JitMethodHintEntry* FindBestMethodHintForInfo(const RuntimeNameInfo& info, int fieldMask)
+    {
+        const JitMethodHintEntry* best = nullptr;
+        for (size_t i = 0; i < s_jitMethodHints.count; ++i)
+        {
+            const JitMethodHintEntry& entry = s_jitMethodHints.entries[i];
+            if (entry.key.methodPattern == nullptr || !MethodHintHasField(entry, fieldMask))
+                continue;
+            if (!KeyMatchesNames(entry.key, info))
+                continue;
+            if (best == nullptr ||
+                entry.key.specificity > best->key.specificity ||
+                (entry.key.specificity == best->key.specificity && entry.order > best->order))
+            {
+                best = &entry;
+            }
+        }
+        return best;
+    }
+
+    const JitTypeHintEntry* FindBestTypeHintForInfo(const RuntimeNameInfo& info, int fieldMask)
+    {
+        const JitTypeHintEntry* best = nullptr;
+        for (size_t i = 0; i < s_jitTypeHints.count; ++i)
+        {
+            const JitTypeHintEntry& entry = s_jitTypeHints.entries[i];
+            if (entry.key.methodPattern != nullptr || !TypeHintHasField(entry, fieldMask))
+                continue;
+            if (!KeyMatchesNames(entry.key, info))
+                continue;
+            if (best == nullptr ||
+                entry.key.specificity > best->key.specificity ||
+                (entry.key.specificity == best->key.specificity && entry.order > best->order))
+            {
+                best = &entry;
+            }
+        }
+        return best;
+    }
+
+    const JitMethodHintEntry* FindBestMethodHintForMethod(MethodDesc* pMethodDesc, int fieldMask)
+    {
+        if (!NCProfileConfig::StaticOptimizationsEnabled() || pMethodDesc == nullptr || s_jitMethodHints.count == 0)
+            return nullptr;
+
+        char typeBuffer[kMaxTypeNameLength];
+        char signatureBuffer[kMaxMethodSignatureLength];
+        RuntimeNameInfo info = {};
+        if (!BuildRuntimeNameInfo(pMethodDesc, true, s_jitMethodHints.hasSignatureKeys,
+                                  typeBuffer, sizeof(typeBuffer),
+                                  signatureBuffer, sizeof(signatureBuffer),
+                                  &info))
+        {
+            return nullptr;
+        }
+
+        if (!s_jitMethodHints.advanced)
+        {
+            const char* methodName = pMethodDesc->GetName();
+            if (methodName == nullptr || methodName[0] == '\0')
+                return nullptr;
+            char combined[kMaxTypeNameLength + 256];
+            int written = snprintf(combined, sizeof(combined), "%s:%s", typeBuffer, methodName);
+            if (written <= 0 || static_cast<size_t>(written) >= sizeof(combined))
+                return nullptr;
+            return LookupLegacyMethodHint(combined, fieldMask);
+        }
+        return FindBestMethodHintForInfo(info, fieldMask);
+    }
+
+    const JitTypeHintEntry* FindBestTypeHintForMethod(MethodDesc* pMethodDesc, int fieldMask)
+    {
+        if (!NCProfileConfig::StaticOptimizationsEnabled() || pMethodDesc == nullptr || s_jitTypeHints.count == 0)
+            return nullptr;
+
+        char typeBuffer[kMaxTypeNameLength];
+        RuntimeNameInfo info = {};
+        if (!BuildRuntimeNameInfo(pMethodDesc, false, false,
+                                  typeBuffer, sizeof(typeBuffer),
+                                  nullptr, 0,
+                                  &info))
+        {
+            return nullptr;
+        }
+
+        if (!s_jitTypeHints.advanced)
+            return LookupLegacyTypeHint(typeBuffer, fieldMask);
+        return FindBestTypeHintForInfo(info, fieldMask);
+    }
+}
+
 int NCProfileConfig::LookupTieringWeightMilli(const char* typeName)
 {
-    return LookupTable(s_tieringTable, typeName);
+    return LookupWeightForTypeName(s_tieringTable, typeName);
 }
 
 int NCProfileConfig::LookupPgoWeightMilli(const char* typeName)
 {
-    return LookupTable(s_pgoTable, typeName);
+    return LookupWeightForTypeName(s_pgoTable, typeName);
 }
 
 bool NCProfileConfig::StaticOptimizationsEnabled()
@@ -1472,44 +2520,31 @@ bool NCProfileConfig::HasStaticJitHints()
 
 bool NCProfileConfig::IsTier1First(MethodDesc* pMethodDesc)
 {
-    if (!HasStaticJitHints() || pMethodDesc == nullptr)
-        return false;
+    const JitMethodHintEntry* methodHint = FindBestMethodHintForMethod(pMethodDesc, kNcHintTier1);
+    if (methodHint != nullptr)
+        return methodHint->tier1;
 
-    char typeName[kMaxTypeNameLength];
-    if (!GetCanonicalTypeName(pMethodDesc, typeName, sizeof(typeName)))
-        return false;
+    const JitTypeHintEntry* typeHint = FindBestTypeHintForMethod(pMethodDesc, kNcHintTier1);
+    return (typeHint != nullptr) ? typeHint->tier1 : false;
+}
 
-    char methodName[kMaxTypeNameLength + 256];
-    if (GetCanonicalMethodName(pMethodDesc, methodName, sizeof(methodName)))
-    {
-        const JitMethodHintEntry* methodHint = LookupJitMethodEntry(methodName);
-        if (methodHint != nullptr && methodHint->hasTier1)
-            return methodHint->tier1;
-    }
+int NCProfileConfig::LookupInlineBoostMilliForMethod(MethodDesc* pMethodDesc)
+{
+    if (!StaticOptimizationsEnabled() || pMethodDesc == nullptr)
+        return 0;
 
-    const JitTypeHintEntry* typeHint = LookupJitTypeEntry(typeName);
-    return (typeHint != nullptr && typeHint->hasTier1) ? typeHint->tier1 : false;
+    const JitMethodHintEntry* methodHint = FindBestMethodHintForMethod(pMethodDesc, kNcHintInlineBoost);
+    if (methodHint != nullptr)
+        return methodHint->inlineBoostMilli;
+
+    const JitTypeHintEntry* typeHint = FindBestTypeHintForMethod(pMethodDesc, kNcHintInlineBoost);
+    return (typeHint != nullptr) ? typeHint->inlineBoostMilli : 0;
 }
 
 int NCProfileConfig::GetInlineBoostMilli(MethodDesc* pMethodDesc)
 {
-    if (!HasStaticJitHints() || pMethodDesc == nullptr)
-        return kDefaultWeightMilli;
-
-    char typeName[kMaxTypeNameLength];
-    if (!GetCanonicalTypeName(pMethodDesc, typeName, sizeof(typeName)))
-        return kDefaultWeightMilli;
-
-    char methodName[kMaxTypeNameLength + 256];
-    if (GetCanonicalMethodName(pMethodDesc, methodName, sizeof(methodName)))
-    {
-        const JitMethodHintEntry* methodHint = LookupJitMethodEntry(methodName);
-        if (methodHint != nullptr && methodHint->hasInlineBoost)
-            return methodHint->inlineBoostMilli;
-    }
-
-    const JitTypeHintEntry* typeHint = LookupJitTypeEntry(typeName);
-    return (typeHint != nullptr && typeHint->hasInlineBoost) ? typeHint->inlineBoostMilli : kDefaultWeightMilli;
+    int boost = LookupInlineBoostMilliForMethod(pMethodDesc);
+    return (boost > 0) ? boost : kDefaultWeightMilli;
 }
 
 int NCProfileConfig::LookupInlineBoostMilliForKey(const char* methodOrTypeKey)
@@ -1517,30 +2552,62 @@ int NCProfileConfig::LookupInlineBoostMilliForKey(const char* methodOrTypeKey)
     if (!HasStaticJitHints() || methodOrTypeKey == nullptr || methodOrTypeKey[0] == '\0')
         return 0;
 
-    const JitMethodHintEntry* methodHint = LookupJitMethodEntry(methodOrTypeKey);
-    if (methodHint != nullptr && methodHint->hasInlineBoost)
-        return methodHint->inlineBoostMilli;
-
-    const JitTypeHintEntry* typeHint = LookupJitTypeEntry(methodOrTypeKey);
-    if (typeHint != nullptr && typeHint->hasInlineBoost)
-        return typeHint->inlineBoostMilli;
-
-    const char* lastColon = strrchr(methodOrTypeKey, ':');
-    if (lastColon != nullptr)
+    char typeBuffer[kMaxTypeNameLength];
+    const char* colon = strrchr(methodOrTypeKey, ':');
+    RuntimeNameInfo info = {};
+    if (colon != nullptr)
     {
-        size_t typeLength = static_cast<size_t>(lastColon - methodOrTypeKey);
-        if (typeLength > 0 && typeLength < kMaxTypeNameLength)
-        {
-            char typeName[kMaxTypeNameLength];
-            memcpy(typeName, methodOrTypeKey, typeLength);
-            typeName[typeLength] = '\0';
-            typeHint = LookupJitTypeEntry(typeName);
-            if (typeHint != nullptr && typeHint->hasInlineBoost)
-                return typeHint->inlineBoostMilli;
-        }
+        size_t typeLength = static_cast<size_t>(colon - methodOrTypeKey);
+        if (typeLength == 0 || typeLength >= sizeof(typeBuffer))
+            return 0;
+        memcpy(typeBuffer, methodOrTypeKey, typeLength);
+        typeBuffer[typeLength] = '\0';
+        info.typeName = typeBuffer;
+        info.methodName = colon + 1;
+        const JitMethodHintEntry* methodHint = FindBestMethodHintForInfo(info, kNcHintInlineBoost);
+        if (methodHint != nullptr)
+            return methodHint->inlineBoostMilli;
+    }
+    else
+    {
+        size_t length = strlen(methodOrTypeKey);
+        if (length == 0 || length >= sizeof(typeBuffer))
+            return 0;
+        memcpy(typeBuffer, methodOrTypeKey, length + 1);
+        info.typeName = typeBuffer;
     }
 
-    return 0;
+    const JitTypeHintEntry* typeHint = FindBestTypeHintForInfo(info, kNcHintInlineBoost);
+    return (typeHint != nullptr) ? typeHint->inlineBoostMilli : 0;
+}
+
+int NCProfileConfig::LookupTieringWeightMilliForMethod(MethodDesc* pMethodDesc)
+{
+    return LookupWeightForMethod(s_tieringTable, pMethodDesc);
+}
+
+int NCProfileConfig::LookupPgoWeightMilliForMethod(MethodDesc* pMethodDesc)
+{
+    return LookupWeightForMethod(s_pgoTable, pMethodDesc);
+}
+
+bool NCProfileConfig::ShouldBypassTieringDelay(MethodDesc* pMethodDesc)
+{
+    if (s_tieringTable.count == 0 || pMethodDesc == nullptr)
+        return false;
+
+    int weightMilli = LookupWeightForMethod(s_tieringTable, pMethodDesc);
+    if (weightMilli <= kDefaultWeightMilli)
+        return false;
+
+    if (s_traceEnabled)
+    {
+        char methodName[kMaxTypeNameLength + 256];
+        if (!GetCanonicalMethodName(pMethodDesc, methodName, sizeof(methodName)))
+            methodName[0] = '\0';
+        Trace("tiering delay bypass method=%s weightMilli=%d\n", methodName, weightMilli);
+    }
+    return true;
 }
 
 size_t NCProfileConfig::GetPrecompileMethodCount()
@@ -1629,11 +2696,7 @@ bool NCProfileConfig::GetStaticPgoHints(MethodDesc* pMethodDesc,
     if (!HasStaticJitHints() || pMethodDesc == nullptr)
         return false;
 
-    char methodName[kMaxTypeNameLength + 256];
-    if (!GetCanonicalMethodName(pMethodDesc, methodName, sizeof(methodName)))
-        return false;
-
-    const JitMethodHintEntry* methodHint = LookupJitMethodEntry(methodName);
+    const JitMethodHintEntry* methodHint = FindBestMethodHintForMethod(pMethodDesc, kNcHintStaticProfile);
     if (methodHint == nullptr || (methodHint->blockCount == 0 && methodHint->devirtCount == 0))
         return false;
 
@@ -1650,27 +2713,13 @@ bool NCProfileConfig::GetStaticPgoHints(MethodDesc* pMethodDesc,
 
 int NCProfileConfig::GetTieringWeightMilli(MethodDesc* pMethodDesc)
 {
-    if (s_tieringTable.count == 0 || pMethodDesc == nullptr)
-        return kDefaultWeightMilli;
-
-    char typeName[kMaxTypeNameLength];
-    if (!GetCanonicalTypeName(pMethodDesc, typeName, sizeof(typeName)))
-        return kDefaultWeightMilli;
-
-    int weightMilli = LookupTable(s_tieringTable, typeName);
+    int weightMilli = LookupWeightForMethod(s_tieringTable, pMethodDesc);
     return (weightMilli > 0) ? weightMilli : kDefaultWeightMilli;
 }
 
 int NCProfileConfig::GetPgoWeightMilli(MethodDesc* pMethodDesc)
 {
-    if (s_pgoTable.count == 0 || pMethodDesc == nullptr)
-        return kDefaultWeightMilli;
-
-    char typeName[kMaxTypeNameLength];
-    if (!GetCanonicalTypeName(pMethodDesc, typeName, sizeof(typeName)))
-        return kDefaultWeightMilli;
-
-    int weightMilli = LookupTable(s_pgoTable, typeName);
+    int weightMilli = LookupWeightForMethod(s_pgoTable, pMethodDesc);
     return (weightMilli > 0) ? weightMilli : kDefaultWeightMilli;
 }
 

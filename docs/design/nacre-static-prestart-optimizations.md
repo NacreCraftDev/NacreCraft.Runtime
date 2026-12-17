@@ -1,22 +1,30 @@
 # NacreCraft Runtime Static Optimization Configuration
 
-NacreCraft.Runtime can read optional optimization hints from the application base directory
-(`AppContext.BaseDirectory`, provided by the host as `APP_CONTEXT_BASE_DIRECTORY`) during CLR startup,
-before any managed code runs. The hints let short-lived or frequently restarted applications tell the
-runtime which managed types are hot and how aggressively they should be optimized, instead of waiting
-for tiered compilation and dynamic PGO to observe runtime behavior.
+NacreCraft.Runtime can read optional optimization hints during CLR startup, before any managed code
+runs. The hints let short-lived or frequently restarted applications tell the runtime which managed
+types or methods are hot and how aggressively they should be optimized, instead of waiting for tiered
+compilation and dynamic PGO to observe runtime behavior. Static hints are startup-time guidance: once
+the runtime has collected dynamic PGO data or the assembly carries ReadyToRun-embedded PGO data, that
+runtime profile takes precedence so long-running processes are not locked to startup guesses.
+
+The configuration directory is resolved in this order:
+
+1. `NC_CONFIG_DIR`, if set to a non-empty path.
+2. The host-provided `APP_CONTEXT_BASE_DIRECTORY` (`AppContext.BaseDirectory`), if non-empty.
+3. The directory containing the current executable (`GetModuleFileName` / `/proc/self/exe` equivalent),
+   for custom hosts that do not provide `APP_CONTEXT_BASE_DIRECTORY`.
 
 All files are optional. When no configuration file is present (or the master switch is disabled), the
 runtime uses its stock heuristics and behavior.
 
 ## Configuration files
 
-All files live directly in the application base directory:
+All files live directly in the resolved configuration directory:
 
 | File | Purpose |
 |---|---|
-| `nacre-tiering.json` | Per-type tiered-compilation promotion weights |
-| `nacre-pgo.json` | Per-type PGO influence multipliers |
+| `nacre-tiering.json` | Per-type / per-method tiered-compilation promotion weights |
+| `nacre-pgo.json` | Per-type / per-method PGO influence multipliers |
 | `nacre-jit.json` | Static JIT hints (tier selection, inlining, block profile, devirtualization, precompilation) |
 | `nacre-runtime.json` | GC role presets and ThreadPool worker thread bounds |
 
@@ -34,34 +42,56 @@ and are not reloaded while the process runs.
 - `NC_PROFILE_TRACE=1`: prints `NCPROF:` diagnostic lines to stderr (configuration load summary,
   matched weights and JIT hints, precompilation progress, and applied GC/ThreadPool presets).
 
-### Type and method names
+### Type and method keys
 
-Type keys use the canonical metadata type name:
+All configuration files share one key syntax:
 
-- Namespace and type separated by `.` (for example `NacreCraft.Network.PacketProcessor`).
-- Nested types separated by `+` (for example `NacreCraft.World.Outer+Inner`).
-- Generic type definitions keep their metadata arity suffix (for example
-  ``System.Collections.Generic.List`1``).
-- Do not include assembly names or generic instantiation arguments.
+```
+TypePattern[:MethodPattern[(ParameterTypes)]][, AssemblyName]
+```
 
-A type entry applies to the type definition, so all methods declared on that type and all generic
-instantiations share its weight. Method entries use `Type:Method` (for example
-`NacreCraft.Network.PacketProcessor:Handle`). Method matching is by metadata method name; overloads
-with the same name share the entry. Dynamic methods and types without a metadata TypeDef are ignored.
+- Type names use canonical metadata names: namespace and type separated by `.`
+  (`NacreCraft.Network.PacketProcessor`), nested types separated by `+`
+  (`NacreCraft.World.Outer+Inner`), generic type definitions keep their metadata arity suffix (for
+  example ``System.Collections.Generic.List`1``).
+- A method key appends `:Method` (for example `NacreCraft.Network.PacketProcessor:Handle`).
+- An optional parameter list disambiguates overloads: `(ParamType1,ParamType2,...)`. Parameter types
+  use the same canonical metadata names (`System.Int32`, `System.String`, `System.Boolean`,
+  `System.Object`, namespace-qualified types, nested `+`, generic definitions with backtick arity),
+  plus `Type`1<System.Int32>` for constructed generics, `[]` / `[,]` for arrays, `&` for byref,
+  `*` for pointer, and `!N` / `!!N` for generic type/method parameters. `()` matches a parameterless
+  method. Whitespace inside the parameter list is ignored. Return types are not part of the signature.
+- A trailing `, AssemblyName` limits the entry to one simple assembly name (case-insensitive;
+  an optional `.dll` suffix is ignored). It can be placed on type keys and method keys.
+- `*` matches any sequence of characters and `?` matches one character in `TypePattern` and
+  `MethodPattern` (not inside the parameter list).
+- Keys without `Method` are type entries and apply to every method declared on the type definition
+  (and all generic instantiations). Keys with `:Method` are method entries and override type entries
+  for matching methods.
+- When several entries match, the most specific wins: method entry over type entry, explicit
+  parameter signature over no signature, assembly-qualified over unqualified, exact name over
+  wildcard. Equal specificity resolves to the last definition in the file. For `nacre-jit.json`,
+  method entries override matching type entry fields; missing fields fall back to the matching type
+  entry.
+- Dynamic methods and types without a metadata TypeDef are ignored for weight/JIT matching.
+- Precompile keys may additionally specify closed generic instantiations for generic type or method
+  definitions: `Namespace.Generic`1<System.Int32>:Echo(System.Int32)` and
+  `Namespace.GenericMethod:Echo<System.Int32>(System.Int32)`.
 
 Missing files are silent. A malformed file prints a warning to stderr and is ignored. Invalid entries
 are skipped.
 
 ## Tiering weights: `nacre-tiering.json`
 
-A JSON object mapping canonical type names to numeric weights (default `1.0`, valid range
+A JSON object mapping canonical type or method keys to numeric weights (default `1.0`, valid range
 `0.01`–`100.0`):
 
 ```json
 {
   "NacreCraft.Network.PacketProcessor": 30.0,
-  "NacreCraft.World.ChunkManager": 2.0,
-  "NacreCraft.Utility.ColdType": 0.5
+  "NacreCraft.World.ChunkManager:Update*": 2.0,
+  "NacreCraft.Network.PacketProcessor:Handle(System.Int32), NacreCraft.Network": 8.0,
+  "NacreCraft.Utility.ColdType, NacreCraft.Utility": 0.5
 }
 ```
 
@@ -70,22 +100,24 @@ Behavior:
 - Call-count thresholds are scaled to `ceil(baseThreshold / weight)`, clamped to `[1, 65535]`
   (applied after the existing cast-helper rule). The threshold is per native code version, so every
   tiered promotion stage (for example Tier0 → Instrumented → Tier1) is accelerated.
-- Methods of types with `weight > 1.0` are placed in a high-priority optimization queue ahead of
-  normal methods.
-- If `nacre-tiering.json` contains any entry with `weight > 1.0`, the process skips the initial
-  call-counting delay so weighted methods can begin counting calls immediately during startup. If
-  all weights are `<= 1.0`, the delay is unchanged.
+- Methods whose effective weight (method entry over type entry) is `> 1.0` are placed in a
+  high-priority optimization queue ahead of normal methods.
+- Methods whose effective weight is `> 1.0` bypass the initial call-counting delay **individually**:
+  each such method begins call counting without waiting for the process-wide delay. Unconfigured
+  methods and methods with weight `<= 1.0` keep the normal delay, so cold paths are unaffected.
+  There is no process-wide disable of the tiering delay.
 - OSR initial patchpoint counters are scaled by `1 / weight` (rounded up, minimum 1) for the root
-  method, so loops in weighted types trigger OSR sooner.
+  method, so loops in weighted types/methods trigger OSR sooner.
 
 ## PGO weights: `nacre-pgo.json`
 
-A JSON object mapping canonical type names to numeric weights (default `1.0`, valid range
+A JSON object mapping canonical type or method keys to numeric weights (default `1.0`, valid range
 `0.05`–`16.0`):
 
 ```json
 {
-  "NacreCraft.Network.PacketProcessor": 4.0
+  "NacreCraft.Network.PacketProcessor": 4.0,
+  "NacreCraft.Network.PacketProcessor:Handle(System.Int32), NacreCraft.Network": 8.0
 }
 ```
 
@@ -103,19 +135,21 @@ available; it does not change when profile data is collected.
 
 ## Static JIT hints: `nacre-jit.json`
 
-A JSON object with `types` (keyed by canonical type name) and `methods` (keyed by `Type:Method`).
-Method fields override fields from the matching type entry; unset fields fall back to the type entry.
+A JSON object with `types` (type keys only) and `methods` (method keys). Type keys support wildcards
+and assembly qualifiers; method keys additionally support overload parameter signatures and closed
+generic arguments for precompilation. Method fields override matching type entry fields; unset fields
+fall back to the matching type entry.
 
 ```json
 {
   "types": {
-    "NacreCraft.World.ChunkManager": {
+    "NacreCraft.World.ChunkManager*": {
       "tier1": true,
       "inlineBoost": 2.0
     }
   },
   "methods": {
-    "NacreCraft.Network.PacketProcessor:Handle": {
+    "NacreCraft.Network.PacketProcessor:Handle(System.Int32), NacreCraft.Network": {
       "tier1": true,
       "inlineBoost": 8.0,
       "blocks": {
@@ -127,6 +161,9 @@ Method fields override fields from the matching type entry; unset fields fall ba
         "24": "NacreCraft.Network.TcpConnection, NacreCraft.Network"
       },
       "precompile": true
+    },
+    "NacreCraft.Network.PacketProcessor:Handle(System.Byte[])": {
+      "tier1": true
     }
   }
 }
@@ -161,8 +198,10 @@ block offsets can be obtained with `ildasm` or the IL byte stream.
 The VM synthesizes `BasicBlockIntCount` PGO schema records containing these weights, which the JIT
 consumes through its normal profile incorporation path (`fgIncorporateBlockCounts`, profile repair
 and layout/inlining heuristics). The synthetic profile source is treated as trusted text PGO data.
-Static block hints are only used when neither dynamic PGO data nor ReadyToRun-embedded PGO data is
-available for the method.
+Static block hints are deliberately fallback-only: they are used only when neither dynamic PGO data
+nor ReadyToRun-embedded PGO data is available for the method. Once runtime PGO or R2R PGO exists it
+replaces the static profile so long-running workloads are optimized from measured behavior rather
+than pinned to startup guesses.
 
 ### `devirt` (object: IL offset string → assembly-qualified type name)
 
@@ -172,8 +211,9 @@ type and synthesizes a `GetLikelyClass` PGO schema record, causing the JIT to tr
 a guarded-devirtualization candidate: it emits a type guard and direct call with the normal slow-path
 fallback. A wrong guess costs a type check and does not affect correctness.
 
-As with `blocks`, static devirtualization hints are only used when no dynamic or ReadyToRun PGO
-profile is available for the method. Up to 32 devirt hints per method are processed.
+As with `blocks`, static devirtualization hints are fallback-only and are ignored when dynamic or
+ReadyToRun PGO profile data is available for the method, allowing runtime profile evidence to win.
+Up to 32 devirt hints per method are processed.
 
 ### `precompile` (boolean)
 
@@ -184,13 +224,15 @@ injection hooks and code rewrites are installed, the loader calls:
 System.Runtime.CompilerServices.NcRuntime.NotifyLoaderReady();
 ```
 
-The call starts a background thread that reads the configured `Type:Method` keys through internal
-QCall helpers, resolves types from the currently loaded assemblies, finds matching non-generic method
-definitions, and calls `RuntimeHelpers.PrepareMethod` for each. Methods are compiled and published
-without executing their bodies or running static constructors. Failures for individual entries are
-ignored.
-
-An optional helper waits for completion:
+The call starts a background thread that reads the configured method keys through internal QCall
+helpers and resolves them using the full key syntax: assembly qualifiers, wildcard type/method
+patterns, overload parameter signatures, and closed generic type/method arguments. Types are
+resolved from the currently loaded assemblies; if an assembly-qualified key names an assembly that is
+not loaded, the worker loads that assembly by simple name (metadata load only - no method body or
+static constructor runs). Wildcard type patterns scan types in the loaded (or specified) assembly and
+match their canonical metadata names. For each matching method it calls
+`RuntimeHelpers.PrepareMethod`; methods are compiled and published without executing their bodies or
+running static constructors. Failures for individual entries are ignored.
 
 ```csharp
 bool completed = System.Runtime.CompilerServices.NcRuntime.WaitForPrecompile(5000);
@@ -203,6 +245,12 @@ Constraints:
 - `WaitForPrecompile` returns `true` when no background precompilation is running (including when no
   `precompile` entries exist).
 - The method list is bounded by `NC_STATIC_OPT`; with `NC_STATIC_OPT=0`, precompilation is a no-op.
+- Only closed generic types/methods can be prepared: a generic type or generic method definition is
+  skipped unless the key supplies concrete generic arguments. Wildcard matches can prepare more
+  methods than configured keys, so the trace count format remains `prepared=N/M` where `M` is the
+  configured key count.
+- Assembly-qualified keys load the named assembly on demand in the default load context; no method
+  bodies, module initializers, or static constructors are executed by precompilation itself.
 
 ## Runtime role presets: `nacre-runtime.json`
 
@@ -285,13 +333,18 @@ GC configuration parser, so the usual ranges and semantics apply.
 ## Implementation overview
 
 - `src/coreclr/vm/ncprofileconfig.h` / `ncprofileconfig.cpp`: startup parsing of the four JSON files,
-  canonical metadata name matching without GC allocations, weight lookup, JIT hint lookup, precompile
-  key enumeration, GC bool/int override lookup, and ThreadPool preset getters.
+  directory resolution (`NC_CONFIG_DIR` → `APP_CONTEXT_BASE_DIRECTORY` → executable directory), key
+  parsing for methods/wildcards/assembly qualifiers, canonical metadata type/method/parameter
+  signature matching without GC allocations, weight lookup, JIT hint lookup, precompile key
+  enumeration, GC bool/int override lookup, and ThreadPool preset getters.
 - `src/coreclr/vm/jithost.cpp`: exposes hint lookups to the JIT through `ICorJitHost` configuration
   keys (`NcPgoWeightsEnabled`, `NcTierWeightsEnabled`, `NcJitHintsEnabled`, `NcPgoWeight:<Type>`,
-  `NcTierWeight:<Type>`, `NcInlineBoost:<Type>:<Method>`).
+  `NcTierWeight:<Type>`, `NcInlineBoost:<Type>:<Method>`). Queries resolve against the root
+  `MethodDesc` recorded by `src/coreclr/vm/jitinterface.cpp` (`invokeCompileMethod`) so method-level
+  entries, overload signatures, wildcards, and assembly qualifiers apply accurately without changing
+  the JIT-EE interface.
 - `src/coreclr/vm/callcounting.cpp`, `codeversion.cpp`, `tieredcompilation.cpp`: tiering threshold
-  scaling, initial delay bypass, and high-priority promotion queue.
+  scaling, per-method initial delay bypass for weights `> 1.0`, and high-priority promotion queue.
 - `src/coreclr/jit/compiler.cpp`, `compiler.h`, `jitconfigvalues.h`: consumes JIT host hints; caches
   PGO/tier/inline hints per compilation.
 - `src/coreclr/jit/inlinepolicy.cpp`: applies `inlineBoost` to the ExtendedDefaultPolicy IL limit
@@ -310,8 +363,9 @@ GC configuration parser, so the usual ranges and semantics apply.
 - `src/coreclr/vm/ncruntimeconfig_qcall.h`, `qcallentrypoints.cpp`: precompilation and ThreadPool
   preset QCalls.
 - `src/coreclr/System.Private.CoreLib/src/System/Runtime/CompilerServices/NcRuntime.cs`: background
-  precompilation implementation, public `NotifyLoaderReady` / `WaitForPrecompile` API, and internal
-  ThreadPool min/max QCall accessors.
+  precompilation implementation (key parsing, assembly loading, wildcard/signature/generic
+  resolution), public `NotifyLoaderReady` / `WaitForPrecompile` API, and internal ThreadPool
+  min/max QCall accessors.
 - `src/libraries/System.Private.CoreLib/src/System/Threading/PortableThreadPool.cs`: applies
   `nacre-runtime.json` min/max worker thread overrides, falling back to the existing ThreadPool
   configuration values when unset.
@@ -321,13 +375,17 @@ GC configuration parser, so the usual ranges and semantics apply.
 
 With `NC_PROFILE_TRACE=1`, the runtime emits `NCPROF:` lines including:
 
-- `loaded tiering=N entries pgo=N entries jitTypes=N jitMethods=N precompile=N disableTieringDelay=0|1 staticOpt=0|1 gcBool=N gcInt=N tpMin=N tpMax=N runtimeOpt=0|1`
+- `loaded tiering=N entries pgo=N entries jitTypes=N jitMethods=N precompile=N tieringFast=N staticOpt=0|1 gcBool=N gcInt=N tpMin=N tpMax=N runtimeOpt=0|1`
+- `using config directory from NC_CONFIG_DIR`
+- `APP_CONTEXT_BASE_DIRECTORY unavailable; using executable directory for profile config`
 - `runtime preset gc.server=0|1`
 - `gc bool override key=... value=0|1`
 - `gc int override key=... value=...`
 - `runtime presets disabled (NC_RUNTIME_OPT=0)`
 - `tier threshold type=... weightMilli=... base=... effective=...`
+- `tiering delay bypass method=... weightMilli=...`
 - `tier1-first method=...`
+- `jit weight lookup key=... milli=...`
 - `jit inline candidate calleeIL=... maxIL=... boostMilli=... decision=...`
 - `jit inline profitability calleeIL=... multiplier=... threshold=... calleeSize=... accepted=...`
 - `static pgo hints method=... blocks=... devirt=...`
@@ -337,23 +395,29 @@ With `NC_PROFILE_TRACE=1`, the runtime emits `NCPROF:` lines including:
 
 ## Limitations
 
-- Weight files (`nacre-tiering.json`, `nacre-pgo.json`) match at type-definition granularity; they do
-  not support per-method entries, wildcards, or assembly-qualified names.
-- `nacre-jit.json` method entries match by metadata method name; overloads share an entry.
-- Static block and devirtualization hints are fallback data and are ignored when dynamic or R2R PGO
-  data exists for the method. Incorrect static hints can degrade layout or inlining decisions, but
-  guarded devirtualization remains correct.
-- `tier1` skips dynamic PGO collection for the method; such methods do not receive the dynamic PGO
+- Wildcards (`*`, `?`) apply only to type and method name patterns; parameter lists and assembly
+  names are matched literally (assembly simple name case-insensitively). Method signatures describe
+  parameter types only; IL overloads that differ solely by return type share configuration.
+- Weight and JIT hints match metadata type/method definitions (including generic definitions);
+  constructed generic syntax (`Type`1<...>`) is used for precompilation, not for per-instantiation
+  weight/JIT hint matching.
+- Static block and devirtualization hints are fallback data and are intentionally ignored when
+  dynamic or ReadyToRun PGO data exists for the method, so runtime profiles from long-running
+  workloads take precedence over startup guesses. Incorrect static hints can degrade layout or
+  inlining decisions before dynamic data exists, but guarded devirtualization remains correct.
+- `tier1` skips dynamic PGO collection for the method; such methods do not receive dynamic PGO
   benefits unless static `blocks`/`devirt` hints are supplied.
-- Any `nacre-tiering.json` entry with weight `> 1.0` disables the initial call-counting delay for the
-  whole process.
-- The JSON files are read once at startup and are not hot-reloaded. Custom hosts that do not provide
-  the `APP_CONTEXT_BASE_DIRECTORY` runtime property skip all configuration files.
+- Tiering delay bypass is per method/type with effective weight `> 1.0`; unconfigured and cold
+  methods keep the normal process-wide delay behavior.
+- The JSON files are read once at startup and are not hot-reloaded. Configuration directory lookup
+  falls back from `NC_CONFIG_DIR` to `APP_CONTEXT_BASE_DIRECTORY` to the executable directory.
 - GC presets are limited to the documented boolean/integer field mapping; values are validated by
   CoreCLR's GC configuration parser. `gc.server=true` has no effect on a single-CPU process.
 - ThreadPool presets apply to the managed `PortableThreadPool` only; they do not configure
   `WindowsThreadPool` when `System.Threading.ThreadPool.UseWindowsThreadPool` is enabled. A
   `nacre-runtime.json` entry overrides the matching stock ThreadPool/GC configuration key.
-- Precompilation only prepares methods whose type can be resolved from already loaded assemblies;
-  generic method definitions are skipped. It does not execute methods or run static constructors.
-  It must be triggered after loader injection is complete.
+- Precompilation prepares only closed methods: open generic type/method definitions are skipped
+  unless concrete generic arguments are supplied in the key. Assembly-qualified keys load the named
+  assembly in the default load context if not already loaded; wildcard scanning can inspect many
+  loaded types. It does not execute method bodies or run static constructors, and it must be triggered
+  after loader injection is complete.

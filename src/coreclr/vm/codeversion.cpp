@@ -1770,14 +1770,21 @@ PCODE CodeVersionManager::PublishVersionableCodeIfNecessary(
                     // - Currently, there is only one call-counted tier in the normal flow of tier transitions for a method. In
                     //   the future there may be more call-counted tiers. Those code versions should be jitted and activated in
                     //   the background and would not reach this path.
-                    if (g_pConfig->TieredCompilation_CallCountingDelayMs() != 0 && !NCProfileConfig::ShouldDisableTieringDelay())
+                    bool ncBypassTieringDelay = false;
+                    if (g_pConfig->TieredCompilation_CallCountingDelayMs() != 0)
+                    {
+                        // Only methods configured with a tiering weight above 1.0 bypass the initial delay; the
+                        // process-wide delay (and its cold-path behavior) remains intact for all other methods.
+                        ncBypassTieringDelay = NCProfileConfig::ShouldBypassTieringDelay(pMethodDesc);
+                    }
+                    if (g_pConfig->TieredCompilation_CallCountingDelayMs() != 0 && !ncBypassTieringDelay)
                     {
                         handleCallCountingForFirstCall = true;
                     }
                     else if (g_pConfig->TieredCompilation_CallCounting())
                     {
-                        // The tiering delay is disabled, avoid creating call counting stubs on the first call to every method,
-                        // as that is a slower path. Instead, wait for a second call to establish call counting.
+                        // The tiering delay is disabled or bypassed for this method, avoid creating call counting stubs on
+                        // the first call, as that is a slower path. Instead, wait for a second call to establish call counting.
                         doPublish = false;
                     }
                 }
