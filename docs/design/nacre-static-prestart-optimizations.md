@@ -18,8 +18,9 @@ All files live directly in the application base directory:
 | `nacre-tiering.json` | Per-type tiered-compilation promotion weights |
 | `nacre-pgo.json` | Per-type PGO influence multipliers |
 | `nacre-jit.json` | Static JIT hints (tier selection, inlining, block profile, devirtualization, precompilation) |
+| `nacre-runtime.json` | GC role presets and ThreadPool worker thread bounds |
 
-All three files are JSON objects with optional comments. They are parsed once during `EEStartup`
+All four files are JSON objects with optional comments. They are parsed once during `EEStartup`
 and are not reloaded while the process runs.
 
 ### Master switch and diagnostics
@@ -27,8 +28,11 @@ and are not reloaded while the process runs.
 - `NC_STATIC_OPT`: controls `nacre-jit.json` static JIT hints, including the precompilation list.
   Enabled by default. Set `NC_STATIC_OPT=0`, `false`, or `off` to disable all `nacre-jit.json` hints
   without rebuilding the runtime. The tiering and PGO weight files are independent of this switch.
+- `NC_RUNTIME_OPT`: controls `nacre-runtime.json` GC role presets and ThreadPool presets, enabled by
+  default. Set `NC_RUNTIME_OPT=0`, `false`, or `off` to disable all runtime presets without
+  rebuilding. The other configuration files are independent of this switch.
 - `NC_PROFILE_TRACE=1`: prints `NCPROF:` diagnostic lines to stderr (configuration load summary,
-  matched weights and JIT hints, and precompilation progress).
+  matched weights and JIT hints, precompilation progress, and applied GC/ThreadPool presets).
 
 ### Type and method names
 
@@ -200,11 +204,89 @@ Constraints:
   `precompile` entries exist).
 - The method list is bounded by `NC_STATIC_OPT`; with `NC_STATIC_OPT=0`, precompilation is a no-op.
 
+## Runtime role presets: `nacre-runtime.json`
+
+`nacre-runtime.json` is a JSON object with optional `gc` and `threadPool` objects. It is controlled by
+the `NC_RUNTIME_OPT` master switch (enabled by default). Missing files are silent; a malformed file
+prints a warning and is ignored; invalid or unknown fields print a warning and are skipped.
+
+```json
+{
+  "gc": {
+    "server": true,
+    "concurrent": false,
+    "retainVM": false,
+    "gen0Size": 134217728,
+    "lohThreshold": 262144
+  },
+  "threadPool": {
+    "minThreads": 7,
+    "maxThreads": 12
+  }
+}
+```
+
+### GC role presets (`gc`)
+
+Boolean fields map to CoreCLR GC configuration keys:
+
+| JSON field | GC private key |
+|---|---|
+| `server` | `gcServer` (also updates the VM's startup GC heap type before GC initialization) |
+| `concurrent` | `gcConcurrent` |
+| `retainVM` | `GCRetainVM` |
+| `noAffinitize` | `GCNoAffinitize` |
+| `cpuGroup` | `GCCpuGroup` |
+| `largePages` | `GCLargePages` |
+| `conservativeGC` | `gcConservative` |
+| `forceCompact` | `gcForceCompact` |
+| `numaAware` | `GCNumaAware` |
+
+Integer fields map to CoreCLR GC configuration keys (64-bit signed values):
+
+| JSON field | GC private key |
+|---|---|
+| `gen0Size` | `GCgen0size` |
+| `lohThreshold` | `GCLOHThreshold` |
+| `heapCount` | `GCHeapCount` |
+| `maxHeapCount` | `GCMaxHeapCount` |
+| `heapAffinitizeMask` | `GCHeapAffinitizeMask` |
+| `dynamicAdaptationMode` | `GCDynamicAdaptationMode` |
+| `conserveMemory` | `GCConserveMemory` |
+| `highMemoryPercent` | `GCHighMemPercent` |
+| `gen0MaxBudget` | `GCGen0MaxBudget` |
+| `gen1MaxBudget` | `GCGen1MaxBudget` |
+| `heapHardLimit` | `GCHeapHardLimit` |
+| `heapHardLimitPercent` | `GCHeapHardLimitPercent` |
+| `regionSize` | `GCRegionSize` |
+| `segmentSize` | `GCSegmentSize` |
+| `latencyMode` | `GCLatencyMode` |
+| `latencyLevel` | `GCLatencyLevel` |
+| `compactRatio` | `GCCompactRatio` |
+
+Presets take precedence over matching stock `runtimeconfig.json`/environment GC knobs for the
+configured keys. `server` updates the VM's startup GC heap type before GC heap creation (a single-CPU
+process still selects workstation GC); other keys are applied when `GCConfig::Initialize` queries
+`GCToEEInterface::GetBooleanConfigValue` / `GetIntConfigValue`. Values are passed through to CoreCLR's
+GC configuration parser, so the usual ranges and semantics apply.
+
+### ThreadPool presets (`threadPool`)
+
+- `minThreads`: positive integer in `[1, 32767]`, or `0` to disable the JSON override (default unset).
+- `maxThreads`: positive integer in `[1, 32767]`, or `0` to disable the JSON override (default unset).
+- A configured value overrides the matching stock `System.Threading.ThreadPool.MinThreads` /
+  `MaxThreads` (or `ThreadPool_ForceMinWorkerThreads` / `ThreadPool_ForceMaxWorkerThreads`) value for
+  the managed portable thread pool. `ThreadPool.GetMinThreads` / `GetMaxThreads` reflect the values.
+- If both are set and `maxThreads < minThreads`, `maxThreads` is ignored with a warning.
+- Applies to `PortableThreadPool` (the default on Windows and Linux). If
+  `System.Threading.ThreadPool.UseWindowsThreadPool` is enabled, the OS thread pool implementation is
+  used and these presets are not applied.
+
 ## Implementation overview
 
-- `src/coreclr/vm/ncprofileconfig.h` / `ncprofileconfig.cpp`: startup parsing of the three JSON files,
-  canonical metadata name matching without GC allocations, weight lookup, JIT hint lookup, and
-  precompile key enumeration.
+- `src/coreclr/vm/ncprofileconfig.h` / `ncprofileconfig.cpp`: startup parsing of the four JSON files,
+  canonical metadata name matching without GC allocations, weight lookup, JIT hint lookup, precompile
+  key enumeration, GC bool/int override lookup, and ThreadPool preset getters.
 - `src/coreclr/vm/jithost.cpp`: exposes hint lookups to the JIT through `ICorJitHost` configuration
   keys (`NcPgoWeightsEnabled`, `NcTierWeightsEnabled`, `NcJitHintsEnabled`, `NcPgoWeight:<Type>`,
   `NcTierWeight:<Type>`, `NcInlineBoost:<Type>:<Method>`).
@@ -221,16 +303,29 @@ Constraints:
   records as fallback profile data.
 - `src/coreclr/jit/fgprofile.cpp`, `importercalls.cpp`: consume static profile weights and GDV
   hints through existing JIT paths.
-- `src/coreclr/vm/ncruntimeconfig_qcall.h`, `qcallentrypoints.cpp`: precompilation QCalls.
+- `src/coreclr/vm/ceemain.cpp`: calls `NCProfileConfig::ApplyRuntimePresets()` after configuration
+  loading to update the startup GC heap type before GC initialization.
+- `src/coreclr/vm/gcenv.ee.cpp`: consults `NCProfileConfig` GC boolean/integer overrides in
+  `GCToEEInterface::GetBooleanConfigValue` / `GetIntConfigValue`.
+- `src/coreclr/vm/ncruntimeconfig_qcall.h`, `qcallentrypoints.cpp`: precompilation and ThreadPool
+  preset QCalls.
 - `src/coreclr/System.Private.CoreLib/src/System/Runtime/CompilerServices/NcRuntime.cs`: background
-  precompilation implementation and public `NotifyLoaderReady` / `WaitForPrecompile` API.
+  precompilation implementation, public `NotifyLoaderReady` / `WaitForPrecompile` API, and internal
+  ThreadPool min/max QCall accessors.
+- `src/libraries/System.Private.CoreLib/src/System/Threading/PortableThreadPool.cs`: applies
+  `nacre-runtime.json` min/max worker thread overrides, falling back to the existing ThreadPool
+  configuration values when unset.
 - `src/libraries/System.Runtime/ref/System.Runtime.cs`: reference API declarations for `NcRuntime`.
 
 ## Diagnostics
 
 With `NC_PROFILE_TRACE=1`, the runtime emits `NCPROF:` lines including:
 
-- `loaded tiering=N entries pgo=N entries jitTypes=N jitMethods=N precompile=N disableTieringDelay=0|1 staticOpt=0|1`
+- `loaded tiering=N entries pgo=N entries jitTypes=N jitMethods=N precompile=N disableTieringDelay=0|1 staticOpt=0|1 gcBool=N gcInt=N tpMin=N tpMax=N runtimeOpt=0|1`
+- `runtime preset gc.server=0|1`
+- `gc bool override key=... value=0|1`
+- `gc int override key=... value=...`
+- `runtime presets disabled (NC_RUNTIME_OPT=0)`
 - `tier threshold type=... weightMilli=... base=... effective=...`
 - `tier1-first method=...`
 - `jit inline candidate calleeIL=... maxIL=... boostMilli=... decision=...`
@@ -254,6 +349,11 @@ With `NC_PROFILE_TRACE=1`, the runtime emits `NCPROF:` lines including:
   whole process.
 - The JSON files are read once at startup and are not hot-reloaded. Custom hosts that do not provide
   the `APP_CONTEXT_BASE_DIRECTORY` runtime property skip all configuration files.
+- GC presets are limited to the documented boolean/integer field mapping; values are validated by
+  CoreCLR's GC configuration parser. `gc.server=true` has no effect on a single-CPU process.
+- ThreadPool presets apply to the managed `PortableThreadPool` only; they do not configure
+  `WindowsThreadPool` when `System.Threading.ThreadPool.UseWindowsThreadPool` is enabled. A
+  `nacre-runtime.json` entry overrides the matching stock ThreadPool/GC configuration key.
 - Precompilation only prepares methods whose type can be resolved from already loaded assemblies;
   generic method definitions are skipped. It does not execute methods or run static constructors.
   It must be triggered after loader injection is complete.

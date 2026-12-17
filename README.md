@@ -147,10 +147,21 @@ static constructors (`WaitForPrecompile(ms)` is available to wait for completion
 [docs/design/nacre-static-prestart-optimizations.md](docs/design/nacre-static-prestart-optimizations.md)
 for the full configuration reference, implementation overview and integration notes.
 
+Runtime role presets are read from an optional `nacre-runtime.json` in the same directory (enabled by
+default, disable with `NC_RUNTIME_OPT=0`). Its `gc` object sets CoreCLR GC configuration keys
+(`server`, `concurrent`, `retainVM`, `noAffinitize`, `cpuGroup`, `largePages`, `gen0Size`, `lohThreshold`,
+`heapCount`, `heapHardLimit`, `dynamicAdaptationMode`, and related boolean/integer keys) before GC
+initialization; its `threadPool` object sets `minThreads`/`maxThreads` (`0` disables an override, valid
+values `1`–`32767`) for the managed portable thread pool, overriding matching
+`System.Threading.ThreadPool.*` configuration values. Overridden GC keys take precedence over matching
+runtimeconfig/environment values; values are validated by the existing GC and ThreadPool configuration
+logic.
+
 Limits: type-definition granularity only (no per-method, wildcard, or assembly matching); shared
 generic definitions share one weight; presence of any tiering weight `> 1.0` disables the initial
-call-counting delay process-wide; the config files are read once at startup and not reloaded; custom
-hosts that do not provide the `APP_CONTEXT_BASE_DIRECTORY` runtime property skip the files.
+call-counting delay process-wide; ThreadPool presets apply only when `UseWindowsThreadPool` is not
+enabled; the config files are read once at startup and not reloaded; custom hosts that do not provide
+the `APP_CONTEXT_BASE_DIRECTORY` runtime property skip the files.
 
 ## Building
 

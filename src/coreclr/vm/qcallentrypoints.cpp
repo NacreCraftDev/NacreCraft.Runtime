@@ -422,6 +422,8 @@ static const Entry s_QCall[] =
     DllImportEntry(NcRuntimeConfig_GetPrecompileMethodCount)
     DllImportEntry(NcRuntimeConfig_GetPrecompileMethodKey)
     DllImportEntry(NcRuntimeConfig_TracePrecompile)
+    DllImportEntry(NcRuntimeConfig_GetThreadPoolMinThreads)
+    DllImportEntry(NcRuntimeConfig_GetThreadPoolMaxThreads)
     DllImportEntry(ReflectionInvocation_PrepareDelegate)
 #ifdef FEATURE_COMINTEROP
     DllImportEntry(ReflectionInvocation_InvokeDispMethod)

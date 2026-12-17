@@ -6,6 +6,8 @@
 #include "hostinformation.h"
 #include "ncprofileconfig.h"
 #include "ncruntimeconfig_qcall.h"
+#include "gcheaputilities.h"
+#include "utilcode.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -45,6 +47,65 @@ namespace
     const size_t kMaxBlockHintsPerMethod = 512;
     const size_t kMaxDevirtHintsPerMethod = 32;
     const size_t kMaxDevirtTypeNameLength = 512;
+    const size_t kMaxGcBoolOverrides = 32;
+    const size_t kMaxGcIntOverrides = 32;
+    const int kMaxThreadPoolThreadCount = 32767;
+
+    struct GcBoolKeyEntry
+    {
+        const char* jsonName;
+        const char* privateKey;
+    };
+
+    struct GcIntKeyEntry
+    {
+        const char* jsonName;
+        const char* privateKey;
+    };
+
+    struct GcBoolOverride
+    {
+        const char* privateKey;
+        bool value;
+    };
+
+    struct GcIntOverride
+    {
+        const char* privateKey;
+        int64_t value;
+    };
+
+    const GcBoolKeyEntry kGcBoolKeyMap[] = {
+        { "server", "gcServer" },
+        { "concurrent", "gcConcurrent" },
+        { "retainVM", "GCRetainVM" },
+        { "noAffinitize", "GCNoAffinitize" },
+        { "cpuGroup", "GCCpuGroup" },
+        { "largePages", "GCLargePages" },
+        { "conservativeGC", "gcConservative" },
+        { "forceCompact", "gcForceCompact" },
+        { "numaAware", "GCNumaAware" },
+    };
+
+    const GcIntKeyEntry kGcIntKeyMap[] = {
+        { "gen0Size", "GCgen0size" },
+        { "lohThreshold", "GCLOHThreshold" },
+        { "heapCount", "GCHeapCount" },
+        { "maxHeapCount", "GCMaxHeapCount" },
+        { "heapAffinitizeMask", "GCHeapAffinitizeMask" },
+        { "dynamicAdaptationMode", "GCDynamicAdaptationMode" },
+        { "conserveMemory", "GCConserveMemory" },
+        { "highMemoryPercent", "GCHighMemPercent" },
+        { "gen0MaxBudget", "GCGen0MaxBudget" },
+        { "gen1MaxBudget", "GCGen1MaxBudget" },
+        { "heapHardLimit", "GCHeapHardLimit" },
+        { "heapHardLimitPercent", "GCHeapHardLimitPercent" },
+        { "regionSize", "GCRegionSize" },
+        { "segmentSize", "GCSegmentSize" },
+        { "latencyMode", "GCLatencyMode" },
+        { "latencyLevel", "GCLatencyLevel" },
+        { "compactRatio", "GCCompactRatio" },
+    };
 
     struct WeightEntry
     {
@@ -102,10 +163,17 @@ namespace
     JitMethodHintTable s_jitMethodHints;
     const char** s_precompileMethodKeys = nullptr;
     size_t s_precompileMethodKeyCount = 0;
+    GcBoolOverride s_gcBoolOverrides[kMaxGcBoolOverrides];
+    size_t s_gcBoolOverrideCount = 0;
+    GcIntOverride s_gcIntOverrides[kMaxGcIntOverrides];
+    size_t s_gcIntOverrideCount = 0;
+    int s_threadPoolMinThreads = 0;
+    int s_threadPoolMaxThreads = 0;
     bool s_initialized = false;
     bool s_traceEnabled = false;
     bool s_disableTieringDelay = false;
     bool s_staticOptEnabled = true;
+    bool s_runtimeOptEnabled = true;
 
     int CompareWeightEntries(const void* a, const void* b)
     {
@@ -931,6 +999,230 @@ namespace
 
         free(data);
     }
+
+    bool IsEnvDisabled(const char* value)
+    {
+        return value != nullptr &&
+               (strcmp(value, "0") == 0 || strcmp(value, "false") == 0 ||
+                strcmp(value, "FALSE") == 0 || strcmp(value, "off") == 0);
+    }
+
+    const char* LookupGcBoolPrivateKey(const char* jsonName)
+    {
+        if (jsonName == nullptr)
+            return nullptr;
+        for (size_t i = 0; i < sizeof(kGcBoolKeyMap) / sizeof(kGcBoolKeyMap[0]); ++i)
+        {
+            if (strcmp(kGcBoolKeyMap[i].jsonName, jsonName) == 0)
+                return kGcBoolKeyMap[i].privateKey;
+        }
+        return nullptr;
+    }
+
+    const char* LookupGcIntPrivateKey(const char* jsonName)
+    {
+        if (jsonName == nullptr)
+            return nullptr;
+        for (size_t i = 0; i < sizeof(kGcIntKeyMap) / sizeof(kGcIntKeyMap[0]); ++i)
+        {
+            if (strcmp(kGcIntKeyMap[i].jsonName, jsonName) == 0)
+                return kGcIntKeyMap[i].privateKey;
+        }
+        return nullptr;
+    }
+
+    void StoreGcBoolOverride(const char* privateKey, bool value)
+    {
+        for (size_t i = 0; i < s_gcBoolOverrideCount; ++i)
+        {
+            if (strcmp(s_gcBoolOverrides[i].privateKey, privateKey) == 0)
+            {
+                s_gcBoolOverrides[i].value = value;
+                return;
+            }
+        }
+        if (s_gcBoolOverrideCount < kMaxGcBoolOverrides)
+        {
+            s_gcBoolOverrides[s_gcBoolOverrideCount].privateKey = privateKey;
+            s_gcBoolOverrides[s_gcBoolOverrideCount].value = value;
+            ++s_gcBoolOverrideCount;
+        }
+    }
+
+    void StoreGcIntOverride(const char* privateKey, int64_t value)
+    {
+        for (size_t i = 0; i < s_gcIntOverrideCount; ++i)
+        {
+            if (strcmp(s_gcIntOverrides[i].privateKey, privateKey) == 0)
+            {
+                s_gcIntOverrides[i].value = value;
+                return;
+            }
+        }
+        if (s_gcIntOverrideCount < kMaxGcIntOverrides)
+        {
+            s_gcIntOverrides[s_gcIntOverrideCount].privateKey = privateKey;
+            s_gcIntOverrides[s_gcIntOverrideCount].value = value;
+            ++s_gcIntOverrideCount;
+        }
+    }
+
+    bool TryGetJsonInt64(const rapidjson::Value& value, int64_t* result)
+    {
+        if (value.IsInt64())
+        {
+            *result = value.GetInt64();
+            return true;
+        }
+        if (value.IsUint64())
+        {
+            uint64_t raw = value.GetUint64();
+            if (raw <= static_cast<uint64_t>(INT64_MAX))
+            {
+                *result = static_cast<int64_t>(raw);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void ParseRuntimePresetFile(const SString& path)
+    {
+        const char* fileLabel = "nacre-runtime.json";
+        size_t fileSize = 0;
+        char* data = ReadConfigFile(path, &fileSize);
+        if (data == nullptr)
+        {
+            NCProfileConfig::Trace("%s absent or unreadable; using defaults\n", fileLabel);
+            return;
+        }
+
+        const char* parseData = data;
+        size_t parseSize = fileSize;
+        if (parseSize >= 3 &&
+            static_cast<unsigned char>(parseData[0]) == 0xEF &&
+            static_cast<unsigned char>(parseData[1]) == 0xBB &&
+            static_cast<unsigned char>(parseData[2]) == 0xBF)
+        {
+            parseData += 3;
+            parseSize -= 3;
+        }
+
+        rapidjson::Document doc;
+        doc.Parse<rapidjson::kParseCommentsFlag>(parseData, parseSize);
+        if (doc.HasParseError() || !doc.IsObject())
+        {
+            fprintf(stderr,
+                    "NacreCraft.Runtime: ignoring malformed %s (JSON error %u at offset %u)\n",
+                    fileLabel,
+                    static_cast<unsigned>(doc.GetParseError()),
+                    static_cast<unsigned>(doc.GetErrorOffset()));
+            free(data);
+            return;
+        }
+
+        const rapidjson::Value* gcValue = FindMemberValue(doc, "gc");
+        if (gcValue != nullptr)
+        {
+            if (!gcValue->IsObject())
+            {
+                fprintf(stderr, "NacreCraft.Runtime: %s: 'gc' must be an object\n", fileLabel);
+            }
+            else
+            {
+                for (auto it = gcValue->MemberBegin(); it != gcValue->MemberEnd(); ++it)
+                {
+                    const char* key = it->name.GetString();
+                    if (key == nullptr || key[0] == '\0')
+                        continue;
+
+                    const char* privateKey = LookupGcBoolPrivateKey(key);
+                    if (privateKey != nullptr)
+                    {
+                        if (!it->value.IsBool())
+                        {
+                            fprintf(stderr, "NacreCraft.Runtime: %s: gc.%s must be a boolean\n", fileLabel, key);
+                            continue;
+                        }
+                        StoreGcBoolOverride(privateKey, it->value.GetBool());
+                        continue;
+                    }
+
+                    privateKey = LookupGcIntPrivateKey(key);
+                    if (privateKey != nullptr)
+                    {
+                        int64_t intValue = 0;
+                        if (!TryGetJsonInt64(it->value, &intValue))
+                        {
+                            fprintf(stderr, "NacreCraft.Runtime: %s: gc.%s must be an integer\n", fileLabel, key);
+                            continue;
+                        }
+                        StoreGcIntOverride(privateKey, intValue);
+                        continue;
+                    }
+
+                    fprintf(stderr, "NacreCraft.Runtime: %s: ignoring unknown gc field '%s'\n", fileLabel, key);
+                }
+            }
+        }
+
+        const rapidjson::Value* threadPoolValue = FindMemberValue(doc, "threadPool");
+        if (threadPoolValue != nullptr)
+        {
+            if (!threadPoolValue->IsObject())
+            {
+                fprintf(stderr, "NacreCraft.Runtime: %s: 'threadPool' must be an object\n", fileLabel);
+            }
+            else
+            {
+                for (auto it = threadPoolValue->MemberBegin(); it != threadPoolValue->MemberEnd(); ++it)
+                {
+                    const char* key = it->name.GetString();
+                    if (key == nullptr || key[0] == '\0')
+                        continue;
+
+                    bool isMin;
+                    if (strcmp(key, "minThreads") == 0)
+                        isMin = true;
+                    else if (strcmp(key, "maxThreads") == 0)
+                        isMin = false;
+                    else
+                    {
+                        fprintf(stderr, "NacreCraft.Runtime: %s: ignoring unknown threadPool field '%s'\n", fileLabel, key);
+                        continue;
+                    }
+
+                    int64_t intValue = 0;
+                    if (!TryGetJsonInt64(it->value, &intValue))
+                    {
+                        fprintf(stderr, "NacreCraft.Runtime: %s: threadPool.%s must be an integer\n", fileLabel, key);
+                        continue;
+                    }
+                    if (intValue != 0 && (intValue < 1 || intValue > kMaxThreadPoolThreadCount))
+                    {
+                        fprintf(stderr, "NacreCraft.Runtime: %s: threadPool.%s must be in [1, %d] or 0 to disable\n",
+                                fileLabel, key, kMaxThreadPoolThreadCount);
+                        continue;
+                    }
+                    if (isMin)
+                        s_threadPoolMinThreads = static_cast<int>(intValue);
+                    else
+                        s_threadPoolMaxThreads = static_cast<int>(intValue);
+                }
+            }
+        }
+
+        if (s_threadPoolMinThreads > 0 && s_threadPoolMaxThreads > 0 &&
+            s_threadPoolMaxThreads < s_threadPoolMinThreads)
+        {
+            fprintf(stderr,
+                    "NacreCraft.Runtime: %s: threadPool.maxThreads (%d) is less than minThreads (%d); ignoring maxThreads\n",
+                    fileLabel, s_threadPoolMaxThreads, s_threadPoolMinThreads);
+            s_threadPoolMaxThreads = 0;
+        }
+
+        free(data);
+    }
 } // namespace
 
 void NCProfileConfig::Initialize()
@@ -943,11 +1235,15 @@ void NCProfileConfig::Initialize()
     s_traceEnabled = (traceEnv != nullptr && traceEnv[0] != '\0' && strcmp(traceEnv, "0") != 0);
 
     const char* staticOptEnv = getenv("NC_STATIC_OPT");
-    if (staticOptEnv != nullptr &&
-        (strcmp(staticOptEnv, "0") == 0 || strcmp(staticOptEnv, "false") == 0 || strcmp(staticOptEnv, "FALSE") == 0 ||
-         strcmp(staticOptEnv, "off") == 0))
+    if (IsEnvDisabled(staticOptEnv))
     {
         s_staticOptEnabled = false;
+    }
+
+    const char* runtimeOptEnv = getenv("NC_RUNTIME_OPT");
+    if (IsEnvDisabled(runtimeOptEnv))
+    {
+        s_runtimeOptEnabled = false;
     }
 
     SString appBase;
@@ -986,14 +1282,30 @@ void NCProfileConfig::Initialize()
         Trace("static JIT optimizations disabled (NC_STATIC_OPT=0)\n");
     }
 
-    Trace("loaded tiering=%u entries pgo=%u entries jitTypes=%u jitMethods=%u precompile=%u disableTieringDelay=%d staticOpt=%d\n",
+    if (s_runtimeOptEnabled)
+    {
+        path.Set(basePath.GetUnicode());
+        path.Append(W("nacre-runtime.json"));
+        ParseRuntimePresetFile(path);
+    }
+    else
+    {
+        Trace("runtime presets disabled (NC_RUNTIME_OPT=0)\n");
+    }
+
+    Trace("loaded tiering=%u entries pgo=%u entries jitTypes=%u jitMethods=%u precompile=%u disableTieringDelay=%d staticOpt=%d gcBool=%u gcInt=%u tpMin=%d tpMax=%d runtimeOpt=%d\n",
           static_cast<unsigned>(s_tieringTable.count),
           static_cast<unsigned>(s_pgoTable.count),
           static_cast<unsigned>(s_jitTypeHints.count),
           static_cast<unsigned>(s_jitMethodHints.count),
           static_cast<unsigned>(s_precompileMethodKeyCount),
           s_disableTieringDelay ? 1 : 0,
-          s_staticOptEnabled ? 1 : 0);
+          s_staticOptEnabled ? 1 : 0,
+          static_cast<unsigned>(s_gcBoolOverrideCount),
+          static_cast<unsigned>(s_gcIntOverrideCount),
+          s_threadPoolMinThreads,
+          s_threadPoolMaxThreads,
+          s_runtimeOptEnabled ? 1 : 0);
 }
 
 bool NCProfileConfig::HasTieringWeights()
@@ -1243,6 +1555,62 @@ const char* NCProfileConfig::GetPrecompileMethodKey(size_t index)
     return s_precompileMethodKeys[index];
 }
 
+bool NCProfileConfig::GetGcBoolOverride(const char* privateKey, bool* value)
+{
+    if (!s_runtimeOptEnabled || privateKey == nullptr || value == nullptr)
+        return false;
+
+    for (size_t i = 0; i < s_gcBoolOverrideCount; ++i)
+    {
+        if (strcmp(s_gcBoolOverrides[i].privateKey, privateKey) == 0)
+        {
+            *value = s_gcBoolOverrides[i].value;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool NCProfileConfig::GetGcIntOverride(const char* privateKey, int64_t* value)
+{
+    if (!s_runtimeOptEnabled || privateKey == nullptr || value == nullptr)
+        return false;
+
+    for (size_t i = 0; i < s_gcIntOverrideCount; ++i)
+    {
+        if (strcmp(s_gcIntOverrides[i].privateKey, privateKey) == 0)
+        {
+            *value = s_gcIntOverrides[i].value;
+            return true;
+        }
+    }
+    return false;
+}
+
+int NCProfileConfig::GetThreadPoolMinThreads()
+{
+    return s_runtimeOptEnabled ? s_threadPoolMinThreads : 0;
+}
+
+int NCProfileConfig::GetThreadPoolMaxThreads()
+{
+    return s_runtimeOptEnabled ? s_threadPoolMaxThreads : 0;
+}
+
+void NCProfileConfig::ApplyRuntimePresets()
+{
+    WRAPPER_NO_CONTRACT;
+    if (!s_runtimeOptEnabled)
+        return;
+
+    bool boolValue = false;
+    if (GetGcBoolOverride("gcServer", &boolValue))
+    {
+        g_heap_type = (boolValue && GetCurrentProcessCpuCount() > 1) ? GC_HEAP_SVR : GC_HEAP_WKS;
+        Trace("runtime preset gc.server=%d\n", boolValue ? 1 : 0);
+    }
+}
+
 bool NCProfileConfig::GetStaticPgoHints(MethodDesc* pMethodDesc,
                                         const NCBlockHint** ppBlockHints,
                                         size_t* pBlockHintCount,
@@ -1347,4 +1715,24 @@ extern "C" void QCALLTYPE NcRuntimeConfig_TracePrecompile(INT32 prepared, INT32 
     END_QCALL;
     if (traceEnabled)
         NCProfileConfig::Trace("managed precompile complete prepared=%d/%d\n", prepared, total);
+}
+
+extern "C" INT32 QCALLTYPE NcRuntimeConfig_GetThreadPoolMinThreads()
+{
+    QCALL_CONTRACT;
+    INT32 value = 0;
+    BEGIN_QCALL;
+    value = static_cast<INT32>(NCProfileConfig::GetThreadPoolMinThreads());
+    END_QCALL;
+    return value;
+}
+
+extern "C" INT32 QCALLTYPE NcRuntimeConfig_GetThreadPoolMaxThreads()
+{
+    QCALL_CONTRACT;
+    INT32 value = 0;
+    BEGIN_QCALL;
+    value = static_cast<INT32>(NCProfileConfig::GetThreadPoolMaxThreads());
+    END_QCALL;
+    return value;
 }

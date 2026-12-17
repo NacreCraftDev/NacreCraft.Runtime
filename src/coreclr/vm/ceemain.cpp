@@ -676,6 +676,7 @@ void EEStartupHelper()
         }
 
         NCProfileConfig::Initialize();
+        NCProfileConfig::ApplyRuntimePresets();
 
         Thread::StaticInitialize();
 

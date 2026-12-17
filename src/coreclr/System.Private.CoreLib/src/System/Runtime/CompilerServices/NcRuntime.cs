@@ -21,6 +21,16 @@ namespace System.Runtime.CompilerServices
         [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "NcRuntimeConfig_TracePrecompile")]
         private static partial void TracePrecompile(int prepared, int total);
 
+        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "NcRuntimeConfig_GetThreadPoolMinThreads")]
+        private static partial int GetThreadPoolMinThreadsInternal();
+
+        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "NcRuntimeConfig_GetThreadPoolMaxThreads")]
+        private static partial int GetThreadPoolMaxThreadsInternal();
+
+        internal static int GetThreadPoolMinThreads() => GetThreadPoolMinThreadsInternal();
+
+        internal static int GetThreadPoolMaxThreads() => GetThreadPoolMaxThreadsInternal();
+
         public static void NotifyLoaderReady()
         {
             if (s_precompileInProgress)

@@ -5,6 +5,7 @@
 #define NCPROFILECONFIG_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 class MethodDesc;
 
@@ -23,11 +24,13 @@ struct NCDevirtHint
 
 // NacreCraft startup profile configuration.
 //
-// Reads optional <app base>/nacre-tiering.json and <app base>/nacre-pgo.json
-// once during EE startup, before any managed code runs. Each file maps a
-// canonical metadata type name ("Namespace.Outer+Inner", generic definitions
-// keep the `N arity suffix) to a numeric weight. All methods declared on a
-// matching type definition share its weight.
+// Reads optional <app base>/nacre-tiering.json, <app base>/nacre-pgo.json and
+// <app base>/nacre-jit.json once during EE startup, before any managed code
+// runs. Each weight file maps a canonical metadata type name
+// ("Namespace.Outer+Inner", generic definitions keep the `N arity suffix) to a
+// numeric weight. All methods declared on a matching type definition share its
+// weight. Also reads <app base>/nacre-runtime.json for GC and ThreadPool role
+// presets.
 class NCProfileConfig
 {
 public:
@@ -61,6 +64,13 @@ public:
     // Methods marked with "precompile": true in nacre-jit.json.
     static size_t GetPrecompileMethodCount();
     static const char* GetPrecompileMethodKey(size_t index);
+
+    // Runtime role presets from nacre-runtime.json (master switch: NC_RUNTIME_OPT, enabled by default).
+    static bool GetGcBoolOverride(const char* privateKey, bool* value);
+    static bool GetGcIntOverride(const char* privateKey, int64_t* value);
+    static int GetThreadPoolMinThreads();
+    static int GetThreadPoolMaxThreads();
+    static void ApplyRuntimePresets();
 
     // Builds the canonical metadata type name. Allocation-free; safe under
     // GC_NOTRIGGER and inside CodeVersionManager locks.
