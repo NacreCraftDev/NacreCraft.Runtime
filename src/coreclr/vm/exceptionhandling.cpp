@@ -2787,17 +2787,19 @@ StackFrame ExInfo::FindParentStackFrameHelper(CrawlFrame* pCF,
         pCurrentExInfo != NULL;
         pCurrentExInfo = (PTR_ExInfo)pCurrentExInfo->m_pPrevNestedInfo)
     {
-        // Check if the ExInfo has just been created.
-        if (pCurrentExInfo->m_ScannedStackRange.IsEmpty())
-        {
-            continue;
-        }
-
+        // An active catch funclet on the switched catcher stack temporarily clears its
+        // unwound stack range, so check the clause SP before skipping empty ranges.
         CallerStackFrame csfFunclet = pCurrentExInfo->m_csfEHClause;
         if (csfCurrent == csfFunclet)
         {
             sfResult = (StackFrame)pCurrentExInfo->m_csfEnclosingClause;
             break;
+        }
+
+        // Check if the ExInfo has just been created.
+        if (pCurrentExInfo->m_ScannedStackRange.IsEmpty())
+        {
+            continue;
         }
     }
 
@@ -3176,9 +3178,16 @@ void CallCatchFunclet(OBJECTREF throwable, BYTE* pHandlerIP, REGDISPLAY* pvRegDi
 #undef CALLEE_SAVED_REGISTER
             fNcNonvolatilesUpdated = true;
 
+            // The funclet runs on the catcher's stack, which lies inside the stack
+            // range the exception has unwound. Temporarily clear the unwound range
+            // while the handler executes so GC stack walks treat the active handler
+            // (and its callees) as live frames instead of already-unwound frames.
+            ExInfo::StackRange savedScannedStackRange = exInfo->m_ScannedStackRange;
+            exInfo->m_ScannedStackRange.Reset();
             dwResumePC = NC_CallEHFuncletOnStack(OBJECTREFToObject(throwable), (void*)pHandlerIP,
                 pvRegDisplay->pCurrentContext, &(exInfo->m_csfEHClause.SP),
                 (UINT_PTR)GetSP(pvRegDisplay->pCurrentContext));
+            exInfo->m_ScannedStackRange = savedScannedStackRange;
         }
         else
 #endif // !TARGET_OSX
