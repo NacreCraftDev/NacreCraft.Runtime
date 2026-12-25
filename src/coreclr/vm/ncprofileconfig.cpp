@@ -121,6 +121,8 @@ namespace
         int specificity;
         bool typeWildcard;
         bool methodWildcard;
+        uint64_t typePatternHash;
+        uint64_t methodPatternHash;
     };
 
     struct WeightEntry
@@ -136,6 +138,8 @@ namespace
         size_t count = 0;
         bool advanced = false;
         bool hasSignatureKeys = false;
+        bool hasMethodKeys = false;
+        bool hasAssemblyKeys = false;
     };
 
     struct JitTypeHintEntry
@@ -168,6 +172,9 @@ namespace
         JitTypeHintEntry* entries = nullptr;
         size_t count = 0;
         bool advanced = false;
+        bool hasAssemblyKeys = false;
+        bool hasTier1Hint = false;
+        bool hasInlineBoostHint = false;
     };
 
     struct JitMethodHintTable
@@ -176,6 +183,10 @@ namespace
         size_t count = 0;
         bool advanced = false;
         bool hasSignatureKeys = false;
+        bool hasAssemblyKeys = false;
+        bool hasTier1Hint = false;
+        bool hasInlineBoostHint = false;
+        bool hasStaticProfileHint = false;
     };
 
     WeightTable s_tieringTable;
@@ -196,6 +207,40 @@ namespace
     bool s_runtimeOptEnabled = true;
 
     thread_local MethodDesc* t_currentJitMethod = nullptr;
+
+    // Per-thread cache of method-independent, type-level config results. The key is
+    // MethodTable* and only non-collectible type definitions are cached, so entries
+    // remain valid for the process lifetime.
+    const size_t kNcCachedTypeNameLength = 256;
+    const size_t kNcTypeHintCacheSize = 128;
+
+    struct NcTypeHintCacheEntry
+    {
+        MethodTable* methodTable;
+        uint64_t typeHash;
+        char typeName[kNcCachedTypeNameLength];
+        int tieringTypeWeightMilli;
+        int pgoTypeWeightMilli;
+        int jitTypeInlineBoostMilli;
+    };
+
+    thread_local NcTypeHintCacheEntry t_typeHintCache[kNcTypeHintCacheSize];
+
+    struct NcResolvedMethodHints
+    {
+        int tieringWeightMilli;
+        int pgoWeightMilli;
+        int inlineBoostMilli;
+    };
+
+    struct NcCurrentJitHintState
+    {
+        NcResolvedMethodHints hints;
+        bool valid;
+    };
+
+    thread_local NcCurrentJitHintState t_currentJitHints;
+    void EnsureCurrentJitHints();
 
     bool IsAsciiSpace(char c);
     char* DuplicateString(const char* text, size_t length);
@@ -425,6 +470,10 @@ namespace
                     pTable->advanced = true;
                 if (entries[i].key.signature != nullptr)
                     pTable->hasSignatureKeys = true;
+                if (entries[i].key.methodPattern != nullptr)
+                    pTable->hasMethodKeys = true;
+                if (entries[i].key.assembly != nullptr)
+                    pTable->hasAssemblyKeys = true;
             }
         }
 
@@ -468,6 +517,19 @@ namespace
                 return true;
         }
         return false;
+    }
+
+    uint64_t HashName(const char* text)
+    {
+        if (text == nullptr || text[0] == '\0')
+            return 0;
+        uint64_t hash = 1469598103934665603ULL;
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(text); *p != '\0'; ++p)
+        {
+            hash ^= *p;
+            hash *= 1099511628211ULL;
+        }
+        return hash;
     }
 
     bool IsSimpleTypeKey(const KeySpec& key)
@@ -720,6 +782,10 @@ namespace
 
         pKey->typeWildcard = ContainsWildcard(pKey->typePattern);
         pKey->methodWildcard = ContainsWildcard(pKey->methodPattern);
+        pKey->typePatternHash = pKey->typeWildcard ? 0 : HashName(pKey->typePattern);
+        pKey->methodPatternHash = (pKey->methodPattern != nullptr && !pKey->methodWildcard)
+                                      ? HashName(pKey->methodPattern)
+                                      : 0;
         int specificity = 0;
         if (pKey->methodPattern != nullptr)
             specificity += 16;
@@ -1003,10 +1069,19 @@ namespace
         s_jitTypeHints.entries = entries;
         s_jitTypeHints.count = count;
         s_jitTypeHints.advanced = false;
+        s_jitTypeHints.hasAssemblyKeys = false;
+        s_jitTypeHints.hasTier1Hint = false;
+        s_jitTypeHints.hasInlineBoostHint = false;
         for (size_t i = 0; i < count; ++i)
         {
             if (entries[i].key.assembly != nullptr || entries[i].key.typeWildcard)
                 s_jitTypeHints.advanced = true;
+            if (entries[i].key.assembly != nullptr)
+                s_jitTypeHints.hasAssemblyKeys = true;
+            if (entries[i].hasTier1)
+                s_jitTypeHints.hasTier1Hint = true;
+            if (entries[i].hasInlineBoost)
+                s_jitTypeHints.hasInlineBoostHint = true;
         }
     }
 
@@ -1280,6 +1355,10 @@ namespace
         s_jitMethodHints.count = count;
         s_jitMethodHints.advanced = false;
         s_jitMethodHints.hasSignatureKeys = false;
+        s_jitMethodHints.hasAssemblyKeys = false;
+        s_jitMethodHints.hasTier1Hint = false;
+        s_jitMethodHints.hasInlineBoostHint = false;
+        s_jitMethodHints.hasStaticProfileHint = false;
         for (size_t i = 0; i < count; ++i)
         {
             const KeySpec& key = entries[i].key;
@@ -1287,6 +1366,14 @@ namespace
                 s_jitMethodHints.advanced = true;
             if (key.signature != nullptr)
                 s_jitMethodHints.hasSignatureKeys = true;
+            if (key.assembly != nullptr)
+                s_jitMethodHints.hasAssemblyKeys = true;
+            if (entries[i].hasTier1)
+                s_jitMethodHints.hasTier1Hint = true;
+            if (entries[i].hasInlineBoost)
+                s_jitMethodHints.hasInlineBoostHint = true;
+            if (entries[i].blockCount != 0 || entries[i].devirtCount != 0)
+                s_jitMethodHints.hasStaticProfileHint = true;
         }
 
         size_t precompileCount = 0;
@@ -1730,12 +1817,33 @@ MethodDesc* NCProfileConfig::SetCurrentJitMethod(MethodDesc* pMethodDesc)
 {
     MethodDesc* previous = t_currentJitMethod;
     t_currentJitMethod = pMethodDesc;
+    t_currentJitHints.valid = false;
     return previous;
 }
 
 MethodDesc* NCProfileConfig::GetCurrentJitMethod()
 {
     return t_currentJitMethod;
+}
+
+int NCProfileConfig::GetCurrentJitTierWeightMilli()
+{
+    EnsureCurrentJitHints();
+    int weightMilli = t_currentJitHints.hints.tieringWeightMilli;
+    return (weightMilli > 0) ? weightMilli : kDefaultWeightMilli;
+}
+
+int NCProfileConfig::GetCurrentJitPgoWeightMilli()
+{
+    EnsureCurrentJitHints();
+    int weightMilli = t_currentJitHints.hints.pgoWeightMilli;
+    return (weightMilli > 0) ? weightMilli : kDefaultWeightMilli;
+}
+
+int NCProfileConfig::GetCurrentJitInlineBoostMilli()
+{
+    EnsureCurrentJitHints();
+    return t_currentJitHints.hints.inlineBoostMilli;
 }
 
 bool NCProfileConfig::TraceEnabled()
@@ -2197,6 +2305,8 @@ namespace
         const char* methodName;
         const char* signature;
         const char* assemblyName;
+        uint64_t typeHash;
+        uint64_t methodHash;
     };
 
     bool KeyMatchesNames(const KeySpec& key, const RuntimeNameInfo& info)
@@ -2213,9 +2323,12 @@ namespace
             if (!WildcardMatch(key.typePattern, info.typeName))
                 return false;
         }
-        else if (strcmp(key.typePattern, info.typeName) != 0)
+        else
         {
-            return false;
+            if (info.typeHash != 0 && key.typePatternHash != info.typeHash)
+                return false;
+            if (strcmp(key.typePattern, info.typeName) != 0)
+                return false;
         }
         if (key.methodPattern != nullptr)
         {
@@ -2226,9 +2339,12 @@ namespace
                 if (!WildcardMatch(key.methodPattern, info.methodName))
                     return false;
             }
-            else if (strcmp(key.methodPattern, info.methodName) != 0)
+            else
             {
-                return false;
+                if (info.methodHash != 0 && key.methodPatternHash != info.methodHash)
+                    return false;
+                if (strcmp(key.methodPattern, info.methodName) != 0)
+                    return false;
             }
             if (key.signature != nullptr)
             {
@@ -2253,7 +2369,9 @@ namespace
         if (!NCProfileConfig::GetCanonicalTypeName(pMethodDesc, typeBuffer, typeBufferSize))
             return false;
         pInfo->typeName = typeBuffer;
+        pInfo->typeHash = HashName(typeBuffer);
         pInfo->methodName = needMethod ? pMethodDesc->GetName() : nullptr;
+        pInfo->methodHash = HashName(pInfo->methodName);
         pInfo->signature = nullptr;
         if (needSignature && signatureBuffer != nullptr && signatureBufferSize != 0 &&
             NCProfileConfig::GetCanonicalMethodSignature(pMethodDesc, signatureBuffer, signatureBufferSize))
@@ -2338,6 +2456,7 @@ namespace
             return LookupLegacyWeightTable(table, typeName);
         RuntimeNameInfo info = {};
         info.typeName = typeName;
+        info.typeHash = HashName(typeName);
         return LookupWeightTableForInfo(table, info);
     }
 
@@ -2365,6 +2484,12 @@ namespace
     {
         if (s_jitMethodHints.count == 0 || methodName == nullptr)
             return nullptr;
+        if (fieldMask == kNcHintTier1 && !s_jitMethodHints.hasTier1Hint)
+            return nullptr;
+        if (fieldMask == kNcHintInlineBoost && !s_jitMethodHints.hasInlineBoostHint)
+            return nullptr;
+        if (fieldMask == kNcHintStaticProfile && !s_jitMethodHints.hasStaticProfileHint)
+            return nullptr;
         size_t lo = 0;
         size_t hi = s_jitMethodHints.count;
         while (lo < hi)
@@ -2388,6 +2513,10 @@ namespace
     {
         if (s_jitTypeHints.count == 0 || typeName == nullptr)
             return nullptr;
+        if (fieldMask == kNcHintTier1 && !s_jitTypeHints.hasTier1Hint)
+            return nullptr;
+        if (fieldMask == kNcHintInlineBoost && !s_jitTypeHints.hasInlineBoostHint)
+            return nullptr;
         size_t lo = 0;
         size_t hi = s_jitTypeHints.count;
         while (lo < hi)
@@ -2409,6 +2538,12 @@ namespace
 
     const JitMethodHintEntry* FindBestMethodHintForInfo(const RuntimeNameInfo& info, int fieldMask)
     {
+        if (fieldMask == kNcHintTier1 && !s_jitMethodHints.hasTier1Hint)
+            return nullptr;
+        if (fieldMask == kNcHintInlineBoost && !s_jitMethodHints.hasInlineBoostHint)
+            return nullptr;
+        if (fieldMask == kNcHintStaticProfile && !s_jitMethodHints.hasStaticProfileHint)
+            return nullptr;
         const JitMethodHintEntry* best = nullptr;
         for (size_t i = 0; i < s_jitMethodHints.count; ++i)
         {
@@ -2429,6 +2564,10 @@ namespace
 
     const JitTypeHintEntry* FindBestTypeHintForInfo(const RuntimeNameInfo& info, int fieldMask)
     {
+        if (fieldMask == kNcHintTier1 && !s_jitTypeHints.hasTier1Hint)
+            return nullptr;
+        if (fieldMask == kNcHintInlineBoost && !s_jitTypeHints.hasInlineBoostHint)
+            return nullptr;
         const JitTypeHintEntry* best = nullptr;
         for (size_t i = 0; i < s_jitTypeHints.count; ++i)
         {
@@ -2450,6 +2589,12 @@ namespace
     const JitMethodHintEntry* FindBestMethodHintForMethod(MethodDesc* pMethodDesc, int fieldMask)
     {
         if (!NCProfileConfig::StaticOptimizationsEnabled() || pMethodDesc == nullptr || s_jitMethodHints.count == 0)
+            return nullptr;
+        if (fieldMask == kNcHintTier1 && !s_jitMethodHints.hasTier1Hint)
+            return nullptr;
+        if (fieldMask == kNcHintInlineBoost && !s_jitMethodHints.hasInlineBoostHint)
+            return nullptr;
+        if (fieldMask == kNcHintStaticProfile && !s_jitMethodHints.hasStaticProfileHint)
             return nullptr;
 
         char typeBuffer[kMaxTypeNameLength];
@@ -2481,6 +2626,10 @@ namespace
     {
         if (!NCProfileConfig::StaticOptimizationsEnabled() || pMethodDesc == nullptr || s_jitTypeHints.count == 0)
             return nullptr;
+        if (fieldMask == kNcHintTier1 && !s_jitTypeHints.hasTier1Hint)
+            return nullptr;
+        if (fieldMask == kNcHintInlineBoost && !s_jitTypeHints.hasInlineBoostHint)
+            return nullptr;
 
         char typeBuffer[kMaxTypeNameLength];
         RuntimeNameInfo info = {};
@@ -2497,6 +2646,207 @@ namespace
         return FindBestTypeHintForInfo(info, fieldMask);
     }
 }
+
+namespace
+{
+    const int kNcWantTiering = 0x1;
+    const int kNcWantPgo = 0x2;
+    const int kNcWantInlineBoost = 0x4;
+
+    bool IsCacheableType(MethodDesc* pMethodDesc)
+    {
+        if (pMethodDesc == nullptr || pMethodDesc->IsDynamicMethod())
+            return false;
+        Module* pModule = pMethodDesc->GetModule();
+        return pModule != nullptr && !pModule->IsCollectible();
+    }
+
+    size_t TypeHintCacheSlot(MethodTable* pMethodTable)
+    {
+        uintptr_t value = reinterpret_cast<uintptr_t>(pMethodTable);
+        value ^= value >> 17;
+        value *= static_cast<uintptr_t>(0x9E3779B97F4A7C15ULL);
+        return static_cast<size_t>(value) & (kNcTypeHintCacheSize - 1);
+    }
+
+    void ResolveMethodHints(MethodDesc* pMethodDesc, int wantedMask, NcResolvedMethodHints* pResult)
+    {
+        pResult->tieringWeightMilli = 0;
+        pResult->pgoWeightMilli = 0;
+        pResult->inlineBoostMilli = 0;
+        if (!s_initialized || pMethodDesc == nullptr)
+            return;
+
+        const bool wantTiering = (wantedMask & kNcWantTiering) != 0 && s_tieringTable.count != 0;
+        const bool wantPgo = (wantedMask & kNcWantPgo) != 0 && s_pgoTable.count != 0;
+        const bool wantInlineBoost = (wantedMask & kNcWantInlineBoost) != 0 &&
+                                     s_staticOptEnabled &&
+                                     (s_jitTypeHints.count != 0 || s_jitMethodHints.count != 0);
+        if (!wantTiering && !wantPgo && !wantInlineBoost)
+            return;
+
+        MethodTable* pMethodTable = pMethodDesc->GetMethodTable();
+        const bool cacheable = pMethodTable != nullptr && IsCacheableType(pMethodDesc);
+        NcTypeHintCacheEntry* pCache = nullptr;
+        int tieringTypeWeightMilli = 0;
+        int pgoTypeWeightMilli = 0;
+        int jitTypeInlineBoostMilli = 0;
+        uint64_t typeHash = 0;
+        char localTypeName[kMaxTypeNameLength];
+        const char* typeName = nullptr;
+
+        if (cacheable)
+        {
+            pCache = &t_typeHintCache[TypeHintCacheSlot(pMethodTable)];
+            if (pCache->methodTable == pMethodTable)
+            {
+                typeName = pCache->typeName;
+                typeHash = pCache->typeHash;
+                tieringTypeWeightMilli = pCache->tieringTypeWeightMilli;
+                pgoTypeWeightMilli = pCache->pgoTypeWeightMilli;
+                jitTypeInlineBoostMilli = pCache->jitTypeInlineBoostMilli;
+            }
+        }
+
+        if (typeName == nullptr)
+        {
+            if (!NCProfileConfig::GetCanonicalTypeName(pMethodDesc, localTypeName, sizeof(localTypeName)))
+                return;
+            typeName = localTypeName;
+            typeHash = HashName(typeName);
+
+            const bool needAssembly = s_tieringTable.hasAssemblyKeys ||
+                                      s_pgoTable.hasAssemblyKeys ||
+                                      s_jitTypeHints.hasAssemblyKeys ||
+                                      s_jitMethodHints.hasAssemblyKeys;
+            RuntimeNameInfo typeInfo = {};
+            typeInfo.typeName = typeName;
+            typeInfo.typeHash = typeHash;
+            if (needAssembly)
+            {
+                Assembly* pAssembly = pMethodDesc->GetAssembly();
+                typeInfo.assemblyName = (pAssembly != nullptr) ? pAssembly->GetSimpleName() : nullptr;
+            }
+
+            if (s_tieringTable.count != 0 && !s_tieringTable.hasMethodKeys)
+                tieringTypeWeightMilli = LookupWeightTableForInfo(s_tieringTable, typeInfo);
+            if (s_pgoTable.count != 0 && !s_pgoTable.hasMethodKeys)
+                pgoTypeWeightMilli = LookupWeightTableForInfo(s_pgoTable, typeInfo);
+            if (s_staticOptEnabled && s_jitTypeHints.count != 0 && s_jitTypeHints.hasInlineBoostHint)
+            {
+                const JitTypeHintEntry* pTypeHint = FindBestTypeHintForInfo(typeInfo, kNcHintInlineBoost);
+                if (pTypeHint != nullptr)
+                    jitTypeInlineBoostMilli = pTypeHint->inlineBoostMilli;
+            }
+
+            if (pCache != nullptr)
+            {
+                const size_t typeNameLength = strlen(typeName);
+                if (typeNameLength < sizeof(pCache->typeName))
+                {
+                    memcpy(pCache->typeName, typeName, typeNameLength + 1);
+                    pCache->typeHash = typeHash;
+                    pCache->tieringTypeWeightMilli = tieringTypeWeightMilli;
+                    pCache->pgoTypeWeightMilli = pgoTypeWeightMilli;
+                    pCache->jitTypeInlineBoostMilli = jitTypeInlineBoostMilli;
+                    pCache->methodTable = pMethodTable;
+                }
+                else
+                {
+                    pCache = nullptr;
+                }
+            }
+        }
+
+        const bool needMethodInfo = (wantTiering && s_tieringTable.hasMethodKeys) ||
+                                    (wantPgo && s_pgoTable.hasMethodKeys) ||
+                                    (wantInlineBoost && s_jitMethodHints.count != 0 &&
+                                     s_jitMethodHints.hasInlineBoostHint);
+        RuntimeNameInfo methodInfo = {};
+        if (needMethodInfo)
+        {
+            const bool needAssembly = s_tieringTable.hasAssemblyKeys ||
+                                      s_pgoTable.hasAssemblyKeys ||
+                                      s_jitTypeHints.hasAssemblyKeys ||
+                                      s_jitMethodHints.hasAssemblyKeys;
+            const bool needSignature = (wantTiering && s_tieringTable.hasMethodKeys && s_tieringTable.hasSignatureKeys) ||
+                                       (wantPgo && s_pgoTable.hasMethodKeys && s_pgoTable.hasSignatureKeys) ||
+                                       (wantInlineBoost && s_jitMethodHints.hasSignatureKeys);
+            methodInfo.typeName = typeName;
+            methodInfo.typeHash = typeHash;
+            methodInfo.methodName = pMethodDesc->GetName();
+            methodInfo.methodHash = HashName(methodInfo.methodName);
+            if (needAssembly)
+            {
+                Assembly* pAssembly = pMethodDesc->GetAssembly();
+                methodInfo.assemblyName = (pAssembly != nullptr) ? pAssembly->GetSimpleName() : nullptr;
+            }
+            char signatureBuffer[kMaxMethodSignatureLength];
+            if (needSignature && NCProfileConfig::GetCanonicalMethodSignature(pMethodDesc, signatureBuffer, sizeof(signatureBuffer)))
+                methodInfo.signature = signatureBuffer;
+
+            if (wantTiering && s_tieringTable.hasMethodKeys)
+                pResult->tieringWeightMilli = LookupWeightTableForInfo(s_tieringTable, methodInfo);
+            if (wantPgo && s_pgoTable.hasMethodKeys)
+                pResult->pgoWeightMilli = LookupWeightTableForInfo(s_pgoTable, methodInfo);
+
+            if (wantInlineBoost && s_jitMethodHints.count != 0 && s_jitMethodHints.hasInlineBoostHint &&
+                methodInfo.methodName != nullptr)
+            {
+                const JitMethodHintEntry* pMethodHint = FindBestMethodHintForInfo(methodInfo, kNcHintInlineBoost);
+                if (pMethodHint != nullptr)
+                    pResult->inlineBoostMilli = pMethodHint->inlineBoostMilli;
+            }
+        }
+
+        if (wantTiering && !s_tieringTable.hasMethodKeys)
+            pResult->tieringWeightMilli = tieringTypeWeightMilli;
+        if (wantPgo && !s_pgoTable.hasMethodKeys)
+            pResult->pgoWeightMilli = pgoTypeWeightMilli;
+        if (wantInlineBoost && pResult->inlineBoostMilli == 0)
+            pResult->inlineBoostMilli = jitTypeInlineBoostMilli;
+    }
+
+    void EnsureCurrentJitHints()
+    {
+        if (t_currentJitHints.valid)
+            return;
+        t_currentJitHints.valid = true;
+        t_currentJitHints.hints.tieringWeightMilli = 0;
+        t_currentJitHints.hints.pgoWeightMilli = 0;
+        t_currentJitHints.hints.inlineBoostMilli = 0;
+
+        MethodDesc* pMethodDesc = t_currentJitMethod;
+        if (pMethodDesc == nullptr)
+            return;
+
+        ResolveMethodHints(pMethodDesc,
+                           kNcWantTiering | kNcWantPgo | kNcWantInlineBoost,
+                           &t_currentJitHints.hints);
+        if (!s_traceEnabled)
+            return;
+
+        char typeBuffer[kMaxTypeNameLength];
+        if (!NCProfileConfig::GetCanonicalTypeName(pMethodDesc, typeBuffer, sizeof(typeBuffer)))
+            return;
+        const char* methodName = pMethodDesc->GetName();
+        if (methodName == nullptr || methodName[0] == '\0')
+            return;
+        char keyBuffer[kMaxTypeNameLength + 256];
+        int written = snprintf(keyBuffer, sizeof(keyBuffer), "%s:%s", typeBuffer, methodName);
+        if (written <= 0 || static_cast<size_t>(written) >= sizeof(keyBuffer))
+            return;
+        if (t_currentJitHints.hints.tieringWeightMilli > 0)
+            NCProfileConfig::Trace("jit weight lookup key=NcTierWeight:%s milli=%d\n",
+                                   keyBuffer, t_currentJitHints.hints.tieringWeightMilli);
+        if (t_currentJitHints.hints.pgoWeightMilli > 0)
+            NCProfileConfig::Trace("jit weight lookup key=NcPgoWeight:%s milli=%d\n",
+                                   keyBuffer, t_currentJitHints.hints.pgoWeightMilli);
+        if (t_currentJitHints.hints.inlineBoostMilli > 0)
+            NCProfileConfig::Trace("jit weight lookup key=NcInlineBoost:%s milli=%d\n",
+                                   keyBuffer, t_currentJitHints.hints.inlineBoostMilli);
+    }
+} // namespace
 
 int NCProfileConfig::LookupTieringWeightMilli(const char* typeName)
 {
@@ -2520,6 +2870,11 @@ bool NCProfileConfig::HasStaticJitHints()
 
 bool NCProfileConfig::IsTier1First(MethodDesc* pMethodDesc)
 {
+    if (pMethodDesc == nullptr || !StaticOptimizationsEnabled())
+        return false;
+    if (!s_jitMethodHints.hasTier1Hint && !s_jitTypeHints.hasTier1Hint)
+        return false;
+
     const JitMethodHintEntry* methodHint = FindBestMethodHintForMethod(pMethodDesc, kNcHintTier1);
     if (methodHint != nullptr)
         return methodHint->tier1;
@@ -2530,15 +2885,9 @@ bool NCProfileConfig::IsTier1First(MethodDesc* pMethodDesc)
 
 int NCProfileConfig::LookupInlineBoostMilliForMethod(MethodDesc* pMethodDesc)
 {
-    if (!StaticOptimizationsEnabled() || pMethodDesc == nullptr)
-        return 0;
-
-    const JitMethodHintEntry* methodHint = FindBestMethodHintForMethod(pMethodDesc, kNcHintInlineBoost);
-    if (methodHint != nullptr)
-        return methodHint->inlineBoostMilli;
-
-    const JitTypeHintEntry* typeHint = FindBestTypeHintForMethod(pMethodDesc, kNcHintInlineBoost);
-    return (typeHint != nullptr) ? typeHint->inlineBoostMilli : 0;
+    NcResolvedMethodHints resolved;
+    ResolveMethodHints(pMethodDesc, kNcWantInlineBoost, &resolved);
+    return resolved.inlineBoostMilli;
 }
 
 int NCProfileConfig::GetInlineBoostMilli(MethodDesc* pMethodDesc)
@@ -2563,7 +2912,9 @@ int NCProfileConfig::LookupInlineBoostMilliForKey(const char* methodOrTypeKey)
         memcpy(typeBuffer, methodOrTypeKey, typeLength);
         typeBuffer[typeLength] = '\0';
         info.typeName = typeBuffer;
+        info.typeHash = HashName(typeBuffer);
         info.methodName = colon + 1;
+        info.methodHash = HashName(info.methodName);
         const JitMethodHintEntry* methodHint = FindBestMethodHintForInfo(info, kNcHintInlineBoost);
         if (methodHint != nullptr)
             return methodHint->inlineBoostMilli;
@@ -2575,6 +2926,7 @@ int NCProfileConfig::LookupInlineBoostMilliForKey(const char* methodOrTypeKey)
             return 0;
         memcpy(typeBuffer, methodOrTypeKey, length + 1);
         info.typeName = typeBuffer;
+        info.typeHash = HashName(typeBuffer);
     }
 
     const JitTypeHintEntry* typeHint = FindBestTypeHintForInfo(info, kNcHintInlineBoost);
@@ -2583,12 +2935,16 @@ int NCProfileConfig::LookupInlineBoostMilliForKey(const char* methodOrTypeKey)
 
 int NCProfileConfig::LookupTieringWeightMilliForMethod(MethodDesc* pMethodDesc)
 {
-    return LookupWeightForMethod(s_tieringTable, pMethodDesc);
+    NcResolvedMethodHints resolved;
+    ResolveMethodHints(pMethodDesc, kNcWantTiering, &resolved);
+    return resolved.tieringWeightMilli;
 }
 
 int NCProfileConfig::LookupPgoWeightMilliForMethod(MethodDesc* pMethodDesc)
 {
-    return LookupWeightForMethod(s_pgoTable, pMethodDesc);
+    NcResolvedMethodHints resolved;
+    ResolveMethodHints(pMethodDesc, kNcWantPgo, &resolved);
+    return resolved.pgoWeightMilli;
 }
 
 bool NCProfileConfig::ShouldBypassTieringDelay(MethodDesc* pMethodDesc)
@@ -2596,7 +2952,9 @@ bool NCProfileConfig::ShouldBypassTieringDelay(MethodDesc* pMethodDesc)
     if (s_tieringTable.count == 0 || pMethodDesc == nullptr)
         return false;
 
-    int weightMilli = LookupWeightForMethod(s_tieringTable, pMethodDesc);
+    NcResolvedMethodHints resolved;
+    ResolveMethodHints(pMethodDesc, kNcWantTiering, &resolved);
+    int weightMilli = resolved.tieringWeightMilli;
     if (weightMilli <= kDefaultWeightMilli)
         return false;
 
@@ -2693,7 +3051,7 @@ bool NCProfileConfig::GetStaticPgoHints(MethodDesc* pMethodDesc,
     if (pDevirtHintCount != nullptr)
         *pDevirtHintCount = 0;
 
-    if (!HasStaticJitHints() || pMethodDesc == nullptr)
+    if (!HasStaticJitHints() || pMethodDesc == nullptr || !s_jitMethodHints.hasStaticProfileHint)
         return false;
 
     const JitMethodHintEntry* methodHint = FindBestMethodHintForMethod(pMethodDesc, kNcHintStaticProfile);
@@ -2713,13 +3071,17 @@ bool NCProfileConfig::GetStaticPgoHints(MethodDesc* pMethodDesc,
 
 int NCProfileConfig::GetTieringWeightMilli(MethodDesc* pMethodDesc)
 {
-    int weightMilli = LookupWeightForMethod(s_tieringTable, pMethodDesc);
+    NcResolvedMethodHints resolved;
+    ResolveMethodHints(pMethodDesc, kNcWantTiering, &resolved);
+    int weightMilli = resolved.tieringWeightMilli;
     return (weightMilli > 0) ? weightMilli : kDefaultWeightMilli;
 }
 
 int NCProfileConfig::GetPgoWeightMilli(MethodDesc* pMethodDesc)
 {
-    int weightMilli = LookupWeightForMethod(s_pgoTable, pMethodDesc);
+    NcResolvedMethodHints resolved;
+    ResolveMethodHints(pMethodDesc, kNcWantPgo, &resolved);
+    int weightMilli = resolved.pgoWeightMilli;
     return (weightMilli > 0) ? weightMilli : kDefaultWeightMilli;
 }
 

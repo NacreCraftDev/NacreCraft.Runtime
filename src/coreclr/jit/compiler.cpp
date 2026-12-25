@@ -28,117 +28,63 @@ XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 
 extern ICorJitHost* g_jitHost;
 
-// NacreCraft: build the canonical metadata type name used by the startup profile config files:
-// Namespace.Outer+Inner, with generic definitions keeping their metadata `N arity suffix.
-static bool NcFormatTypeOrMethodName(ICorJitInfo* compHnd,
-                                     CORINFO_METHOD_HANDLE methodHnd,
-                                     bool includeMethod,
-                                     char* buffer,
-                                     size_t bufferSize)
+int Compiler::GetNcTierWeightMilli()
 {
-    if (compHnd == nullptr || methodHnd == nullptr || buffer == nullptr || bufferSize == 0)
-        return false;
-    buffer[0] = '\0';
-
-    const char* className = nullptr;
-    const char* namespaceName = nullptr;
-    const char* enclosingClassNames[32] = {};
-    const size_t enclosingCapacity = sizeof(enclosingClassNames) / sizeof(enclosingClassNames[0]);
-    const char* methodName = compHnd->getMethodNameFromMetadata(
-        methodHnd, &className, &namespaceName, enclosingClassNames, enclosingCapacity);
-    if (className == nullptr || className[0] == '\0')
-        return false;
-    if (includeMethod && (methodName == nullptr || methodName[0] == '\0'))
-        return false;
-
-    size_t pos = 0;
-    auto appendPart = [&](const char* text) -> bool
+    if (!compNcTierWeightQueried)
     {
-        if (text == nullptr || text[0] == '\0')
-            return true;
-        size_t length = strlen(text);
-        if (pos + length >= bufferSize)
-            return false;
-        memcpy(buffer + pos, text, length);
-        pos += length;
-        buffer[pos] = '\0';
-        return true;
-    };
-    auto appendChar = [&](char c) -> bool
-    {
-        if (pos + 1 >= bufferSize)
-            return false;
-        buffer[pos++] = c;
-        buffer[pos] = '\0';
-        return true;
-    };
-
-    if (namespaceName != nullptr && namespaceName[0] != '\0')
-    {
-        if (!appendPart(namespaceName) || !appendChar('.'))
-            return false;
+        compNcTierWeightQueried = true;
+        compNcTierWeightMilli = 1000;
+        if (!compIsForInlining() && JitConfig.NcTierWeightsEnabled() != 0 && g_jitHost != nullptr)
+        {
+            int weightMilli = g_jitHost->getIntConfigValue("NcCurrentTierWeightMilli", 0);
+            if (weightMilli > 0)
+                compNcTierWeightMilli = weightMilli;
+        }
     }
-
-    size_t enclosingCount = 0;
-    while (enclosingCount < enclosingCapacity && enclosingClassNames[enclosingCount] != nullptr)
-        ++enclosingCount;
-
-    // Enclosing classes are returned from innermost to outermost.
-    for (size_t i = enclosingCount; i > 0; --i)
-    {
-        if (!appendPart(enclosingClassNames[i - 1]) || !appendChar('+'))
-            return false;
-    }
-
-    if (!appendPart(className))
-        return false;
-
-    if (includeMethod)
-    {
-        if (!appendChar(':') || !appendPart(methodName))
-            return false;
-    }
-
-    return true;
+    return compNcTierWeightMilli;
 }
 
-static bool NcQueryHintValue(ICorJitInfo* compHnd,
-                             CORINFO_METHOD_HANDLE methodHnd,
-                             const char* keyPrefix,
-                             bool includeMethod,
-                             int* pValue)
+int Compiler::GetNcPgoWeightMilli()
 {
-    if (g_jitHost == nullptr || pValue == nullptr)
-        return false;
-
-    char name[1200];
-    if (!NcFormatTypeOrMethodName(compHnd, methodHnd, includeMethod, name, sizeof(name)))
-        return false;
-
-    char key[1240];
-    int length = snprintf(key, sizeof(key), "%s%s", keyPrefix, name);
-    if (length < 0 || static_cast<size_t>(length) >= sizeof(key))
-        return false;
-
-    const char* value = g_jitHost->getStringConfigValue(key);
-    if (value == nullptr)
-        return false;
-
-    int parsed = atoi(value);
-    g_jitHost->freeStringConfigValue(value);
-    if (parsed <= 0)
-        return false;
-
-    *pValue = parsed;
-    return true;
+    if (!compNcPgoWeightQueried)
+    {
+        compNcPgoWeightQueried = true;
+        compNcPgoWeightMilli = 1000;
+        if (!compIsForInlining() && compNcPgoHintEligible &&
+            JitConfig.NcPgoWeightsEnabled() != 0 && g_jitHost != nullptr)
+        {
+            int weightMilli = g_jitHost->getIntConfigValue("NcCurrentPgoWeightMilli", 0);
+            if (weightMilli > 0)
+                compNcPgoWeightMilli = weightMilli;
+        }
+    }
+    return compNcPgoWeightMilli;
 }
 
-static int NcQueryTypeWeightMilli(ICorJitInfo* compHnd, CORINFO_METHOD_HANDLE methodHnd, const char* keyPrefix)
+int Compiler::GetNcInlineBoostMilli()
 {
-    int weightMilli = 1000;
-    if (NcQueryHintValue(compHnd, methodHnd, keyPrefix, false, &weightMilli))
-        return weightMilli;
-    return 1000;
+    if (!compNcInlineHintQueried)
+    {
+        compNcInlineHintQueried = true;
+        compNcInlineBoostMilli = 1000;
+        compNcInlineHintMatched = false;
+        if (!compIsForInlining() && JitConfig.NcJitHintsEnabled() != 0 && g_jitHost != nullptr)
+        {
+            int boostMilli = g_jitHost->getIntConfigValue("NcCurrentInlineBoostMilli", 0);
+            if (boostMilli > 0)
+            {
+                compNcInlineBoostMilli = boostMilli;
+                compNcInlineHintMatched = true;
+            }
+        }
+    }
+    return compNcInlineBoostMilli;
+}
+
+bool Compiler::NcInlineHintMatched()
+{
+    GetNcInlineBoostMilli();
+    return compNcInlineHintMatched;
 }
 
 unsigned Compiler::jitTotalMethodCompiled = 0;
@@ -2550,30 +2496,14 @@ void Compiler::compInitOptions(JitFlags* jitFlags)
     fgPgoConsistent  = false;
     fgPgoDynamic     = false;
 
-    compNcPgoWeightMilli  = 1000;
+    compNcPgoWeightMilli = 1000;
     compNcTierWeightMilli = 1000;
     compNcInlineBoostMilli = 1000;
     compNcInlineHintMatched = false;
-    if (!compIsForInlining())
-    {
-        if (JitConfig.NcTierWeightsEnabled() != 0)
-        {
-            compNcTierWeightMilli = NcQueryTypeWeightMilli(info.compCompHnd, info.compMethodHnd, "NcTierWeight:");
-        }
-        if (jitFlags->IsSet(JitFlags::JIT_FLAG_BBOPT) && JitConfig.NcPgoWeightsEnabled() != 0)
-        {
-            compNcPgoWeightMilli = NcQueryTypeWeightMilli(info.compCompHnd, info.compMethodHnd, "NcPgoWeight:");
-        }
-        if (JitConfig.NcJitHintsEnabled() != 0)
-        {
-            int inlineBoostMilli = 1000;
-            if (NcQueryHintValue(info.compCompHnd, info.compMethodHnd, "NcInlineBoost:", true, &inlineBoostMilli))
-            {
-                compNcInlineBoostMilli = inlineBoostMilli;
-                compNcInlineHintMatched = true;
-            }
-        }
-    }
+    compNcTierWeightQueried = false;
+    compNcPgoWeightQueried = false;
+    compNcInlineHintQueried = false;
+    compNcPgoHintEligible = jitFlags->IsSet(JitFlags::JIT_FLAG_BBOPT);
 
     if (jitFlags->IsSet(JitFlags::JIT_FLAG_BBOPT))
     {

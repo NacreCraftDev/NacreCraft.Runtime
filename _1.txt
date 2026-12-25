@@ -1,0 +1,1496 @@
+   qwq@XSY  50    NacreCraft.Runtime  main   
+➜  rg -n -C 8 "add_tpa_asset|name_to_resolved_asset_map_t|resolved_asset" src/native/corehost/hostpolicy
+src/native/corehost/hostpolicy\deps_resolver.cpp
+84-            return path;
+85-        }
+86-
+87-        return path.substr(name_pos + 1);
+88-    }
+89-
+90-    // A uniqifying append helper that doesn't let two entries with the same
+91-    // "asset_name" be part of the "items" paths.
+92:    void add_tpa_asset(
+93-        const deps_asset_t& asset,
+94-        const pal::string_t& resolved_path,
+95:        name_to_resolved_asset_map_t* items)
+96-    {
+97:        name_to_resolved_asset_map_t::iterator existing = items->find(asset.name);
+98-        if (existing == items->end())
+99-        {
+100-            if (trace::is_enabled())
+101-            {
+102-                trace::verbose(_X("Adding tpa entry: %s, AssemblyVersion: %s, FileVersion: %s"),
+103-                    resolved_path.c_str(),
+104-                    asset.assembly_version.as_str().c_str(),
+105-                    asset.file_version.as_str().c_str());
+106-            }
+107-
+108:            items->emplace(asset.name, deps_resolved_asset_t(asset, resolved_path));
+109-        }
+110-    }
+111-
+112-    // -----------------------------------------------------------------------------
+113-    // Load local assemblies by priority order of their file extensions and
+114-    // uniquified by their simple name.
+115-    //
+116-    void get_dir_assemblies(
+117-        const pal::string_t& dir,
+118-        const pal::string_t& dir_name,
+119:        name_to_resolved_asset_map_t* items)
+120-    {
+121-        version_t empty;
+122-        trace::verbose(_X("Adding files from %s dir %s"), dir_name.c_str(), dir.c_str());
+123-
+124-        // Managed extensions in priority order, pick DLL over EXE and NI over IL.
+125-        const pal::string_t managed_ext[] = { _X(".ni.dll"), _X(".dll"), _X(".ni.exe"), _X(".exe") };
+126-
+127-        // List of files in the dir
+--
+167-                file_path.append(file);
+168-
+169-                trace::verbose(_X("Adding %s to %s assembly set from %s"),
+170-                    file_name.c_str(),
+171-                    dir_name.c_str(),
+172-                    file_path.c_str());
+173-
+174-                deps_asset_t asset(file_name, file, empty, empty);
+175:                add_tpa_asset(asset, file_path, items);
+176-            }
+177-        }
+178-    }
+179-} // end of anonymous namespace
+180-
+181-void deps_resolver_t::setup_shared_store_probes(
+182-    const std::vector<pal::string_t>& shared_stores)
+183-{
+--
+412-/**
+413- *  Resolve the TPA assembly locations
+414- */
+415-bool deps_resolver_t::resolve_tpa_list(
+416-        pal::string_t* output,
+417-        std::unordered_set<pal::string_t>* breadcrumb,
+418-        bool ignore_missing_assemblies)
+419-{
+420:    name_to_resolved_asset_map_t items;
+421-
+422-    auto process_entry = [&](const pal::string_t& deps_dir, const deps_entry_t& entry, int fx_level) -> bool
+423-    {
+424-        if (breadcrumb != nullptr && entry.is_serviceable)
+425-        {
+426-            breadcrumb->insert(entry.library_name + _X(",") + entry.library_version);
+427-            breadcrumb->insert(entry.library_name);
+428-        }
+--
+433-            return true;
+434-        }
+435-
+436-        trace::info(_X("Processing TPA for deps entry [%s, %s, %s, local_path: %s] with fx level: %d"),
+437-            entry.library_name.c_str(), entry.library_version.c_str(), entry.asset.relative_path.c_str(), entry.asset.local_path.empty() ? _X("<not_set>") : entry.asset.local_path.c_str(), fx_level);
+438-
+439-        pal::string_t resolved_path;
+440-
+441:        name_to_resolved_asset_map_t::iterator existing = items.find(entry.asset.name);
+442-        if (existing == items.end())
+443-        {
+444-            bool found_in_bundle = false;
+445-            if (probe_deps_entry(entry, deps_dir, fx_level, &resolved_path, found_in_bundle))
+446-            {
+447-                // Assemblies loaded directly from the bundle are not added to the TPA list.
+448-                // The runtime directly probes the bundle-manifest using a host-callback.
+449-                if (!found_in_bundle)
+450-                {
+451:                    add_tpa_asset(entry.asset, resolved_path, &items);
+452-                }
+453-
+454-                return true;
+455-            }
+456-
+457-            return report_missing_assembly_in_manifest(entry, ignore_missing_assemblies);
+458-        }
+459-        else
+--
+467-                    entry.library_name.c_str(),
+468-                    entry.library_version.c_str(),
+469-                    entry.asset.relative_path.c_str(),
+470-                    existing->second.resolved_path.c_str());
+471-
+472-                return false;
+473-            }
+474-
+475:            deps_resolved_asset_t* existing_entry = &existing->second;
+476-
+477-            // If deps entry is same or newer than existing, then see if it should be replaced
+478-            if (entry.asset.assembly_version > existing_entry->asset.assembly_version ||
+479-                (entry.asset.assembly_version == existing_entry->asset.assembly_version && entry.asset.file_version >= existing_entry->asset.file_version))
+480-            {
+481-                bool found_in_bundle = false;
+482-                if (probe_deps_entry(entry, deps_dir, fx_level, &resolved_path, found_in_bundle))
+483-                {
+--
+489-                            resolved_path.c_str(), entry.asset.assembly_version.as_str().c_str(), entry.asset.file_version.as_str().c_str());
+490-
+491-                        existing_entry = nullptr;
+492-                        items.erase(existing);
+493-
+494-                        if (!found_in_bundle)
+495-                        {
+496-                            deps_asset_t asset(entry.asset.name, entry.asset.relative_path, entry.asset.assembly_version, entry.asset.file_version);
+497:                            add_tpa_asset(asset, resolved_path, &items);
+498-                        }
+499-                    }
+500-                }
+501-                else if (fx_level != AppFxLevel)
+502-                {
+503-                    // The framework is missing a newer package, so this is an error.
+504-                    // For compat, it is not an error for the app; this can occur for the main application assembly when using --depsfile
+505-                    // and the app assembly does not exist with the deps file.
+
+src/native/corehost/hostpolicy\deps_resolver.h
+19-struct probe_paths_t
+20-{
+21-    pal::string_t tpa;
+22-    pal::string_t native;
+23-    pal::string_t resources;
+24-    pal::string_t coreclr;
+25-};
+26-
+27:struct deps_resolved_asset_t
+28-{
+29:    deps_resolved_asset_t(const deps_asset_t& asset, const pal::string_t& resolved_path)
+30-        : asset(asset)
+31-        , resolved_path(resolved_path) { }
+32-
+33-    deps_asset_t asset;
+34-    pal::string_t resolved_path;
+35-};
+36-
+37:typedef std::unordered_map<pal::string_t, deps_resolved_asset_t> name_to_resolved_asset_map_t;
+38-
+39-class deps_resolver_t
+40-{
+41-public:
+42-    deps_resolver_t(
+43-        const arguments_t& args,
+44-        const fx_definition_vector_t& fx_definitions,
+45-        const pal::char_t* additional_deps_serialized,
+   qwq@XSY  50    NacreCraft.Runtime  main   
+➜  rg -n -C 6 "to_library_package_path|to_dir_path|to_package_path|local_path|relative_path" src/native/corehost/hostpolicy/deps_entry.cpp
+27-//     - if extracted, candidate is the full-path to the extracted file.
+28-//     - if not extracted, candidate is empty.
+29-// * Otherwise, candidate is the full local path of the file.
+30-//
+31-// Parameters:
+32-//    base - The base directory to look for the relative path of this entry
+33://    relative_path - Relative path of to look for this entry
+34-//    str  - (out) If the method returns true, contains the file path for this deps entry
+35-//    search_options - Flags to instruct where to look for this deps entry
+36-//    found_in_bundle - (out) True if the candidate is located within the single-file bundle and not extracted.
+37-//
+38-// Returns:
+39-//    If the file exists in the path relative to the "base" directory within the
+40-//    single-file or on disk.
+41-
+42:static bool to_path(const pal::string_t& base, const pal::string_t& relative_path, pal::string_t* str, uint32_t search_options, bool &found_in_bundle)
+43-{
+44-    pal::string_t& candidate = *str;
+45-
+46-    candidate.clear();
+47-    found_in_bundle = false;
+48-
+--
+50-    if (base.empty())
+51-    {
+52-        return false;
+53-    }
+54-
+55-    // Reserve space for the path below
+56:    candidate.reserve(base.length() + relative_path.length() + 2); // +2 for directory separator and null terminator
+57-
+58-    bool look_in_bundle = search_options & deps_entry_t::search_options::look_in_bundle;
+59-    bool is_servicing = search_options & deps_entry_t::search_options::is_servicing;
+60-
+61-    assert(!is_servicing || !look_in_bundle);
+62-
+63-    if (look_in_bundle && bundle::info_t::is_single_file_bundle())
+64-    {
+65-        const bundle::runner_t* app = bundle::runner_t::app();
+66-
+67-        if (app->has_base(base))
+68-        {
+69:            // If relative_path is found in the single-file bundle,
+70-            // app::locate() will set candidate to the full-path to the assembly extracted out to disk.
+71-            bool extracted_to_disk = false;
+72:            if (app->locate(relative_path, candidate, extracted_to_disk))
+73-            {
+74-                found_in_bundle = !extracted_to_disk;
+75:                trace::verbose(_X("    %s found in bundle [%s] %s"), relative_path.c_str(), candidate.c_str(), extracted_to_disk ? _X("(extracted)") : _X(""));
+76-                return true;
+77-            }
+78-            else
+79-            {
+80:                trace::verbose(_X("    %s not found in bundle"), relative_path.c_str());
+81-            }
+82-        }
+83-        else
+84-        {
+85-            trace::verbose(_X("    %s not searched in bundle base path %s doesn't match bundle base %s."),
+86:                             relative_path.c_str(), base.c_str(), app->base_path().c_str());
+87-        }
+88-    }
+89-
+90-    candidate.assign(base);
+91:    append_path(&candidate, relative_path.c_str());
+92-
+93-    if (search_options & deps_entry_t::search_options::file_existence)
+94-    {
+95-        if (!pal::file_exists(candidate))
+96-        {
+97-            trace::verbose(_X("    Does not exist: %s"), candidate.c_str());
+--
+114-    if (is_servicing && bundle::info_t::is_single_file_bundle())
+115-    {
+116-        bundle::runner_t* app = bundle::runner_t::mutable_app();
+117-        assert(!app->has_base(base));
+118-        assert(!found_in_bundle);
+119-
+120:        if (app->disable(relative_path))
+121-        {
+122:            trace::verbose(_X("    %s disabled in bundle because of servicing override %s"), relative_path.c_str(), candidate.c_str());
+123-        }
+124-    }
+125-
+126-    return true;
+127-}
+128-
+--
+135-//    search_options - Flags to instruct where to look for this deps entry
+136-//    found_in_bundle - Whether the asset was found in the single-file bundle
+137-//
+138-// Returns:
+139-//    If the file exists in the path relative to the "base" directory.
+140-//
+141:bool deps_entry_t::to_dir_path(const pal::string_t& base, pal::string_t* str, uint32_t search_options, bool& found_in_bundle) const
+142-{
+143:    pal::string_t relative_path = normalize_dir_separator(asset.local_path);
+144:    if (relative_path.empty())
+145-    {
+146:        relative_path = normalize_dir_separator(asset.relative_path);
+147-        if (library_type != _X("runtimepack")) // runtimepack assets set the path to the local path
+148-        {
+149:            pal::string_t file_name = get_filename(relative_path);
+150-
+151-            // Compute the expected relative path for this asset.
+152-            //   resource: <ietf-code>/<asset_file_name>
+153-            //   runtime/native: <asset_file_name>
+154-            if (asset_type == asset_types::resources)
+155-            {
+156-                // Resources are represented as "lib/<netstandrd_ver>/<ietf-code>/<ResourceAssemblyName.dll>" in the deps.json.
+157:                // The <ietf-code> is the "directory" in the relative_path below, so extract it.
+158:                pal::string_t ietf_dir = get_directory(relative_path);
+159-
+160-                // get_directory returns with DIR_SEPARATOR appended that we need to remove.
+161-                assert(ietf_dir.back() == DIR_SEPARATOR);
+162-                remove_trailing_dir_separator(&ietf_dir);
+163-
+164-                // Extract IETF code from "lib/<netstandrd_ver>/<ietf-code>"
+165-                ietf_dir = get_filename(ietf_dir);
+166-
+167-                trace::verbose(_X("  Detected a resource asset, will query <base>/<ietf>/<file_name> base: %s ietf: %s asset: %s"),
+168-                    base.c_str(), ietf_dir.c_str(), asset.name.c_str());
+169-
+170:                relative_path = ietf_dir;
+171:                append_path(&relative_path, file_name.c_str());
+172-            }
+173-            else
+174-            {
+175:                relative_path = std::move(file_name);
+176-            }
+177-        }
+178-
+179:        trace::verbose(_X("  Computed relative path: %s"), relative_path.c_str());
+180-    }
+181-
+182-    search_options &= ~deps_entry_t::search_options::is_servicing;
+183:    return to_path(base, relative_path, str, search_options, found_in_bundle);
+184-}
+185-
+186-// -----------------------------------------------------------------------------
+187-// Given a "base" directory, yield the relative path of this file in the package
+188-// layout or servicing location.
+189-//
+--
+192-//    str  - If the method returns true, contains the file path for this deps entry
+193-//    search_options - Flags to instruct where to look for this deps entry
+194-//
+195-// Returns:
+196-//    If the file exists in the path relative to the "base" directory.
+197-//
+198:bool deps_entry_t::to_package_path(const pal::string_t& base, pal::string_t* str, uint32_t search_options) const
+199-{
+200-    bool found_in_bundle;
+201:    bool result = to_path(base, normalize_dir_separator(asset.relative_path), str, search_options, found_in_bundle);
+202-    assert(!found_in_bundle);
+203-    return result;
+204-}
+205-
+206-// -----------------------------------------------------------------------------
+207-// Given a "base" directory, yield the relative path of this file in the package
+--
+212-//    str  - If the method returns true, contains the file path for this deps entry
+213-//    search_options - Flags to instruct where to look for this deps entry
+214-//
+215-// Returns:
+216-//    If the file exists in the path relative to the "base" directory.
+217-//
+218:bool deps_entry_t::to_library_package_path(const pal::string_t& base, pal::string_t* str, uint32_t search_options) const
+219-{
+220-    str->clear();
+221-
+222-    // Base directory must be present to obtain full path
+223-    if (base.empty())
+224-    {
+--
+235-    else
+236-    {
+237-        append_path(&new_base, library_path.c_str());
+238-    }
+239-
+240-    search_options &= ~deps_entry_t::search_options::look_in_bundle;
+241:    return to_package_path(new_base, str, search_options);
+242-}
+   qwq@XSY  50    NacreCraft.Runtime  main   
+➜  rg -n -C 8 "published_deps_dir|setup_probe_config|m_app_dir|get_app_dir|probe_dir" src/native/corehost/hostpolicy/deps_resolver.cpp
+186-        if (pal::directory_exists(shared))
+187-        {
+188-            m_probes.push_back(probe_config_t::lookup(shared));
+189-            m_needs_file_existence_checks = true;
+190-        }
+191-    }
+192-}
+193-
+194:pal::string_t deps_resolver_t::get_lookup_probe_directories()
+195-{
+196-    pal::string_t directories;
+197-    for (const auto& pc : m_probes)
+198-    {
+199-        if (pc.is_lookup())
+200-        {
+201:            directories.append(pc.probe_dir);
+202-            directories.push_back(PATH_SEPARATOR);
+203-        }
+204-    }
+205-
+206-    return directories;
+207-}
+208-
+209:void deps_resolver_t::setup_probe_config(
+210-    const std::vector<pal::string_t>& shared_stores,
+211-    const std::vector<pal::string_t>& additional_probe_paths)
+212-{
+213-    if (pal::directory_exists(m_core_servicing))
+214-    {
+215-        pal::string_t ext_ni = m_core_servicing;
+216-        append_path(&ext_ni, get_current_arch_name());
+217-        if (pal::directory_exists(ext_ni))
+--
+225-        append_path(&ext_pkgs, _X("pkgs"));
+226-        m_probes.push_back(probe_config_t::svc(ext_pkgs));
+227-
+228-        m_needs_file_existence_checks = true;
+229-    }
+230-
+231-    // The published deps directory to be probed: either app or FX directory.
+232-    // The probe directory will be available at probe time.
+233:    m_probes.push_back(probe_config_t::published_deps_dir());
+234-
+235-    // The framework locations, starting with highest level framework.
+236-    for (int32_t i = 1; i < static_cast<int32_t>(m_fx_definitions.size()); ++i)
+237-    {
+238-        if (pal::directory_exists(m_fx_definitions[i]->get_dir()))
+239-        {
+240-            m_probes.push_back(probe_config_t::fx(m_fx_definitions[i]->get_dir(), m_fx_deps[i].get(), i));
+241-        }
+--
+312-
+313-        if (config.is_fx())
+314-        {
+315-            assert(fx_level <= config.fx_level);
+316-
+317-            // If the deps json has the package name and version, then someone has already done rid selection and
+318-            // put the right asset in the dir. So checking just package name and version would suffice.
+319-            // No need to check further for the exact asset relative sub path.
+320:            if (config.probe_deps_json->has_package(entry.library_name, entry.library_version) && entry.to_dir_path(config.probe_dir, candidate, search_options, found_in_bundle))
+321-            {
+322-                assert(!found_in_bundle);
+323-                trace::verbose(_X("    Probed deps json and matched '%s'"), candidate->c_str());
+324-                return true;
+325-            }
+326-
+327-            trace::verbose(_X("    Skipping... not found in deps json."));
+328-        }
+--
+349-                    return true;
+350-                }
+351-            }
+352-
+353-            trace::verbose(_X("    Skipping... not found in deps dir '%s'"), deps_dir.c_str());
+354-        }
+355-        else
+356-        {
+357:            if (entry.to_library_package_path(config.probe_dir, candidate, search_options | (config.is_servicing() ? deps_entry_t::search_options::is_servicing : 0)))
+358-            {
+359-                trace::verbose(_X("    Probed package dir and matched '%s'"), candidate->c_str());
+360-                return true;
+361-            }
+362-
+363:            trace::verbose(_X("    Skipping... not found in probe dir '%s'"), config.probe_dir.c_str());
+364-        }
+365-
+366-        // continue to try next probe config
+367-    }
+368-    return false;
+369-}
+370-
+371-bool report_missing_assembly_in_manifest(const deps_entry_t& entry, bool continueResolving = false)
+--
+514-    // We do not support self-contained in a libhost scenario since in the self-contained scenario,
+515-    // we cannot determine what assemblies are framework assemblies, and what assemblies are app-local assemblies.
+516-    if (m_host_mode != host_mode_t::libhost)
+517-    {
+518-        // Add the app's entries
+519-        const auto& deps_entries = get_app_deps().get_entries(deps_entry_t::asset_types::runtime);
+520-        for (const auto& entry : deps_entries)
+521-        {
+522:            if (!process_entry(m_app_dir, entry, 0))
+523-            {
+524-                return false;
+525-            }
+526-        }
+527-
+528-        // If the deps file wasn't present or has missing entries, then
+529-        // add the app local assemblies to the TPA. This is only valid
+530-        // in non-libhost scenarios (e.g. comhost).
+531-        if (!get_app_deps().exists())
+532-        {
+533-            // Obtain the local assemblies in the app dir.
+534:            get_dir_assemblies(m_app_dir, _X("local"), &items);
+535-        }
+536-    }
+537-
+538-    // There should be no additional deps files in a libhost scenario.
+539-    // See comments during additional deps.json resolution.
+540-    assert(m_additional_deps.empty() || m_host_mode != host_mode_t::libhost);
+541-
+542-    // If additional deps files were specified that need to be treated as part of the
+543-    // application, then add them to the mix as well.
+544-    for (const auto& additional_deps : m_additional_deps)
+545-    {
+546-        auto additional_deps_entries = additional_deps->get_entries(deps_entry_t::asset_types::runtime);
+547-        for (auto entry : additional_deps_entries)
+548-        {
+549:            if (!process_entry(m_app_dir, entry, 0))
+550-            {
+551-                return false;
+552-            }
+553-        }
+554-    }
+555-
+556-    // Probe FX deps entries after app assemblies are added.
+557-    if (m_is_framework_dependent)
+--
+726-    {
+727-        callback((*it)->get_deps_file());
+728-    }
+729-}
+730-
+731-/**
+732- *  Resolve native and culture assembly directories based on "asset_type" parameter.
+733- */
+734:bool deps_resolver_t::resolve_probe_dirs(
+735-        deps_entry_t::asset_types asset_type,
+736-        pal::string_t* output,
+737-        std::unordered_set<pal::string_t>* breadcrumb)
+738-{
+739-    bool is_resources = asset_type == deps_entry_t::asset_types::resources;
+740-    assert(is_resources || asset_type == deps_entry_t::asset_types::native);
+741-
+742-    // For resources assemblies, we need to provide the base directory of the resources path.
+--
+807-
+808-        return true;
+809-    };
+810-
+811-    // Add app entries
+812-    const auto& entries = get_app_deps().get_entries(asset_type);
+813-    for (const auto& entry : entries)
+814-    {
+815:        if (!add_package_cache_entry(entry, m_app_dir, 0))
+816-        {
+817-            return false;
+818-        }
+819-    }
+820-
+821-    // If the deps file is missing for the app, add known locations.
+822-    // For libhost scenarios, there is no app or app path
+823-    if (m_host_mode != host_mode_t::libhost && !get_app_deps().exists())
+824-    {
+825:        assert(!m_app_dir.empty());
+826-
+827-        // App local path
+828:        add_unique_path(asset_type, m_app_dir, &items, output, &non_serviced, core_servicing);
+829-
+830-        if (m_coreclr_path.empty())
+831-        {
+832-            // deps_resolver treats being able to get the coreclr path as optional, so we ignore the return value here.
+833-            // The caller is responsible for checking whether coreclr path is set and handling as appropriate.
+834:            (void) file_exists_in_dir(m_app_dir, LIBCORECLR_NAME, &m_coreclr_path);
+835-        }
+836-    }
+837-
+838-    // Handle any additional deps.json that were specified.
+839-    for (const auto& additional_deps : m_additional_deps)
+840-    {
+841-        const auto additional_deps_entries = additional_deps->get_entries(asset_type);
+842-        for (const auto& entry : additional_deps_entries)
+843-        {
+844:            if (!add_package_cache_entry(entry, m_app_dir, 0))
+845-            {
+846-                return false;
+847-            }
+848-        }
+849-    }
+850-
+851-    // Add fx package locations to fx_dir
+852-    for (int32_t i = 1; i < static_cast<int32_t>(m_fx_definitions.size()); ++i)
+--
+881-//
+882-bool deps_resolver_t::resolve_probe_paths(probe_paths_t* probe_paths, std::unordered_set<pal::string_t>* breadcrumb, bool ignore_missing_assemblies)
+883-{
+884-    if (!resolve_tpa_list(&probe_paths->tpa, breadcrumb, ignore_missing_assemblies))
+885-    {
+886-        return false;
+887-    }
+888-
+889:    if (!resolve_probe_dirs(deps_entry_t::asset_types::native, &probe_paths->native, breadcrumb))
+890-    {
+891-        return false;
+892-    }
+893-
+894:    if (!resolve_probe_dirs(deps_entry_t::asset_types::resources, &probe_paths->resources, breadcrumb))
+895-    {
+896-        return false;
+897-    }
+898-
+899-    // If we found coreclr and the jit during native path probe, set the paths now.
+900-    probe_paths->coreclr = m_coreclr_path;
+901-
+902-    return true;
+   qwq@XSY  50    NacreCraft.Runtime  main   
+➜  rg -n -C 8 "TrustedPlatformAssemblies|TRUSTED_PLATFORM_ASSEMBLIES|tpa_list|probe_paths\.tpa" src/native/corehost
+src/native/corehost\host_runtime_contract.h
+17-#define HOST_PROPERTY_RUNTIME_CONTRACT "HOST_RUNTIME_CONTRACT"
+18-#define HOST_PROPERTY_APP_PATHS "APP_PATHS"
+19-#define HOST_PROPERTY_BUNDLE_PROBE "BUNDLE_PROBE"
+20-#define HOST_PROPERTY_BUNDLE_EXTRACTION_PATH "BUNDLE_EXTRACTION_PATH"
+21-#define HOST_PROPERTY_ENTRY_ASSEMBLY_NAME "ENTRY_ASSEMBLY_NAME"
+22-#define HOST_PROPERTY_NATIVE_DLL_SEARCH_DIRECTORIES "NATIVE_DLL_SEARCH_DIRECTORIES"
+23-#define HOST_PROPERTY_PINVOKE_OVERRIDE "PINVOKE_OVERRIDE"
+24-#define HOST_PROPERTY_PLATFORM_RESOURCE_ROOTS "PLATFORM_RESOURCE_ROOTS"
+25:#define HOST_PROPERTY_TRUSTED_PLATFORM_ASSEMBLIES "TRUSTED_PLATFORM_ASSEMBLIES"
+26-
+27-// Any callbacks set on this contract are expected to be valid for the lifetime of the process
+28-struct host_runtime_contract
+29-{
+30-    size_t size;
+31-
+32-    // Context for the contract. Pass to functions taking a contract context.
+33-    void* context;
+
+src/native/corehost\hostpolicy\hostpolicy_context.cpp
+243-    // System.Private.CoreLib.dll is expected to be next to CoreCLR.dll - add its path to the TPA list.
+244-    if (!bundle::info_t::is_single_file_bundle() ||
+245-        bundle::runner_t::app()->probe(CORELIB_NAME) == nullptr)
+246-    {
+247-        pal::string_t corelib_path = clr_dir;
+248-        append_path(&corelib_path, CORELIB_NAME);
+249-
+250-        // Append CoreLib path
+251:        if (!probe_paths.tpa.empty() && probe_paths.tpa.back() != PATH_SEPARATOR)
+252-        {
+253:            probe_paths.tpa.push_back(PATH_SEPARATOR);
+254-        }
+255-
+256:        probe_paths.tpa.append(corelib_path);
+257-    }
+258-
+259-    pal::string_t fx_deps_str;
+260-    if (resolver.is_framework_dependent())
+261-    {
+262-        // Use the root fx to define FX_DEPS_FILE
+263-        fx_deps_str = resolver.get_root_deps().get_deps_file();
+264-    }
+--
+282-        {
+283-            app_context_deps_str += deps_file;
+284-        }
+285-    });
+286-
+287-    // Build properties for CoreCLR instantiation
+288-    pal::string_t app_base;
+289-    resolver.get_app_dir(&app_base);
+290:    coreclr_properties.add(common_property::TrustedPlatformAssemblies, probe_paths.tpa.c_str());
+291-    coreclr_properties.add(common_property::NativeDllSearchDirectories, probe_paths.native.c_str());
+292-    coreclr_properties.add(common_property::PlatformResourceRoots, probe_paths.resources.c_str());
+293-    coreclr_properties.add(common_property::AppContextBaseDirectory, app_base.c_str());
+294-    coreclr_properties.add(common_property::AppContextDepsFiles, app_context_deps_str.c_str());
+295-    coreclr_properties.add(common_property::FxDepsFile, fx_deps_str.c_str());
+296-    coreclr_properties.add(common_property::ProbingDirectories, resolver.get_lookup_probe_directories().c_str());
+297-    coreclr_properties.add(common_property::RuntimeIdentifier, get_runtime_id().c_str());
+298-
+
+src/native/corehost\hostpolicy\hostpolicy.cpp
+980-    if (!resolver.resolve_probe_paths(&probe_paths, nullptr, /* ignore_missing_assemblies */ true))
+981-    {
+982-        return StatusCode::ResolverResolveFailure;
+983-    }
+984-
+985-    if (trace::is_enabled())
+986-    {
+987-        trace::info(_X("corehost_resolve_component_dependencies results: {"));
+988:        trace::info(_X("  assembly_paths: '%s'"), probe_paths.tpa.data());
+989-        trace::info(_X("  native_search_paths: '%s'"), probe_paths.native.data());
+990-        trace::info(_X("  resource_search_paths: '%s'"), probe_paths.resources.data());
+991-        trace::info(_X("}"));
+992-    }
+993-
+994-    result(
+995:        probe_paths.tpa.data(),
+996-        probe_paths.native.data(),
+997-        probe_paths.resources.data());
+998-
+999-    return 0;
+1000-}
+1001-
+1002-//
+1003-// Sets a callback which is to be used to write errors to.
+
+src/native/corehost\hostpolicy\deps_resolver.h
+201-
+202-    const deps_json_t& get_app_deps() const
+203-    {
+204-        return *m_fx_deps[0];
+205-    }
+206-
+207-private:
+208-    // Resolve order for TPA lookup.
+209:    bool resolve_tpa_list(
+210-        pal::string_t* output,
+211-        std::unordered_set<pal::string_t>* breadcrumb,
+212-        bool ignore_missing_assemblies);
+213-
+214-    // Resolve order for culture and native DLL lookup.
+215-    bool resolve_probe_dirs(
+216-        deps_entry_t::asset_types asset_type,
+217-        pal::string_t* output,
+
+src/native/corehost\hostpolicy\deps_resolver.cpp
+407-    }
+408-
+409-    return continueResolving;
+410-}
+411-
+412-/**
+413- *  Resolve the TPA assembly locations
+414- */
+415:bool deps_resolver_t::resolve_tpa_list(
+416-        pal::string_t* output,
+417-        std::unordered_set<pal::string_t>* breadcrumb,
+418-        bool ignore_missing_assemblies)
+419-{
+420-    name_to_resolved_asset_map_t items;
+421-
+422-    auto process_entry = [&](const pal::string_t& deps_dir, const deps_entry_t& entry, int fx_level) -> bool
+423-    {
+--
+876-//                         resolved path ordering.
+877-//     breadcrumb        - set of breadcrumb paths - or null if no breadcrumbs should be collected.
+878-//     ignore_missing_assemblies - if set to true, resolving TPA assemblies will not fail if an assembly can't be found on disk
+879-//                                 instead such entry will simply be ignored.
+880-//
+881-//
+882-bool deps_resolver_t::resolve_probe_paths(probe_paths_t* probe_paths, std::unordered_set<pal::string_t>* breadcrumb, bool ignore_missing_assemblies)
+883-{
+884:    if (!resolve_tpa_list(&probe_paths->tpa, breadcrumb, ignore_missing_assemblies))
+885-    {
+886-        return false;
+887-    }
+888-
+889-    if (!resolve_probe_dirs(deps_entry_t::asset_types::native, &probe_paths->native, breadcrumb))
+890-    {
+891-        return false;
+892-    }
+
+src/native/corehost\hostpolicy\coreclr.h
+49-    std::mutex _shutdown_lock;
+50-    bool _is_shutdown;
+51-    host_handle_t _host_handle;
+52-    domain_id_t _domain_id;
+53-};
+54-
+55-enum class common_property
+56-{
+57:    TrustedPlatformAssemblies,
+58-    NativeDllSearchDirectories,
+59-    PlatformResourceRoots,
+60-    AppContextBaseDirectory,
+61-    AppContextDepsFiles,
+62-    FxDepsFile,
+63-    ProbingDirectories,
+64-    StartUpHooks,
+65-    AppPaths,
+
+src/native/corehost\hostpolicy\coreclr.cpp
+150-    _is_shutdown = true;
+151-    return coreclr_contract.coreclr_shutdown(_host_handle, _domain_id, latchedExitCode);
+152-}
+153-
+154-namespace
+155-{
+156-    const pal::char_t *PropertyNameMapping[] =
+157-    {
+158:        _X("TRUSTED_PLATFORM_ASSEMBLIES"),
+159-        _X("NATIVE_DLL_SEARCH_DIRECTORIES"),
+160-        _X("PLATFORM_RESOURCE_ROOTS"),
+161-        _X("APP_CONTEXT_BASE_DIRECTORY"),
+162-        _X("APP_CONTEXT_DEPS_FILES"),
+163-        _X("FX_DEPS_FILE"),
+164-        _X("PROBING_DIRECTORIES"),
+165-        _X("STARTUP_HOOKS"),
+166-        _X("APP_PATHS"),
+   qwq@XSY  50    NacreCraft.Runtime  main   
+➜  rg -n "APP_PATHS|APP_NI_PATHS|TRUSTED_PLATFORM_ASSEMBLIES|AssemblyLoadContext|Resolving|BindAssemblyByName|BindAssemblySpec" src/coreclr
+src/coreclr\System.Private.CoreLib\System.Private.CoreLib.csproj
+228:    <Compile Include="$(BclSourcesRoot)\System\Runtime\Loader\AssemblyLoadContext.CoreCLR.cs" />
+
+src/coreclr\dlls\mscorrc\mscorrc.rc
+645:        BFA_IJW_IN_COLLECTIBLE_ALC              "Cannot load a mixed assembly into a collectible AssemblyLoadContext."
+688:    IDS_HOST_ASSEMBLY_RESOLVER_DYNAMICALLY_EMITTED_ASSEMBLIES_UNSUPPORTED "Dynamically emitted assemblies are unsupported for AssemblyLoadContext resolution."
+
+src/coreclr\binder\inc\defaultassemblybinder.h
+46:    HRESULT BindAssemblyByNameWorker(
+
+src/coreclr\binder\inc\customassemblybinder.h
+44:                                UINT_PTR ptrAssemblyLoadContext,
+47:    void PrepareForLoadContextRelease(INT_PTR ptrManagedStrongAssemblyLoadContext);
+51:    HRESULT BindAssemblyByNameWorker(BINDER_SPACE::AssemblyName *pAssemblyName, BINDER_SPACE::Assembly **ppCoreCLRFoundAssembly);
+55:    // A strong GC handle to the managed AssemblyLoadContext. This handle is set when the unload of the AssemblyLoadContext is initiated
+56:    // to keep the managed AssemblyLoadContext alive until the unload is finished.
+57:    // We still keep the weak handle pointing to the same managed AssemblyLoadContext so that native code can use the handle above
+58:    // to refer to it during the whole lifetime of the AssemblyLoadContext.
+59:    INT_PTR m_ptrManagedStrongAssemblyLoadContext;
+
+src/coreclr\binder\inc\bindertracing.h
+41:            SString AssemblyLoadContext;
+42:            SString RequestingAssemblyLoadContext;
+83:            AssemblyLoadContextLoad = 1,
+85:            DefaultAssemblyLoadContextFallback = 3,
+87:            AssemblyLoadContextResolvingEvent = 5,
+157:        // if it was set through a function call (e.g. BindAssemblyByNameWorker()), or
+
+src/coreclr\binder\inc\assemblybindercommon.hpp
+50:        static HRESULT BindUsingHostAssemblyResolver (/* in */ INT_PTR pAssemblyLoadContextToBindWithin,
+
+src/coreclr\tools\tieringtest\tieringtest.cs
+82:        AssemblyLoadContext alc = AssemblyLoadContext.Default;
+
+src/coreclr\binder\defaultassemblybinder.cpp
+14:HRESULT DefaultAssemblyBinder::BindAssemblyByNameWorker(BINDER_SPACE::AssemblyName *pAssemblyName,
+51:    hr = BindAssemblyByNameWorker(pAssemblyName, &pCoreCLRFoundAssembly, false /* excludeAppPaths */);
+65:        INT_PTR pAssemblyLoadContext = GetAssemblyLoadContext();
+66:        if (pAssemblyLoadContext == (INT_PTR)NULL)
+80:                pAssemblyLoadContext = GetAssemblyLoadContext();
+81:                _ASSERTE(pAssemblyLoadContext != (INT_PTR)NULL);
+85:        if (pAssemblyLoadContext != (INT_PTR)NULL)
+87:            hr = AssemblyBinderCommon::BindUsingHostAssemblyResolver(pAssemblyLoadContext, pAssemblyName,
+91:                // We maybe returned an assembly that was bound to a different AssemblyLoadContext instance.
+149:                hr = BindAssemblyByNameWorker(pAssemblyName, &pCoreCLRFoundAssembly, true /* excludeAppPaths */);
+
+src/coreclr\binder\customassemblybinder.cpp
+16:HRESULT CustomAssemblyBinder::BindAssemblyByNameWorker(BINDER_SPACE::AssemblyName *pAssemblyName,
+50:    // 5) Invoke the LoadContext's Resolving event. If assembly is found, use it.
+61:        hr = BindAssemblyByNameWorker(pAssemblyName, &pCoreCLRFoundAssembly);
+75:            hr = AssemblyBinderCommon::BindUsingHostAssemblyResolver(GetAssemblyLoadContext(), pAssemblyName,
+155:// managed AssemblyLoadContext type.
+161:                                           UINT_PTR ptrAssemblyLoadContext,
+180:                // AssemblyLoadContext instance
+181:                pBinder->SetAssemblyLoadContext(ptrAssemblyLoadContext);
+208:void CustomAssemblyBinder::PrepareForLoadContextRelease(INT_PTR ptrManagedStrongAssemblyLoadContext)
+222:    m_ptrManagedStrongAssemblyLoadContext = ptrManagedStrongAssemblyLoadContext;
+230:    // native LoaderAllocators of two collectible contexts in case the AssemblyLoadContext.Unload was called on the current
+231:    // context before returning from its AssemblyLoadContext.Load override or the context's Resolving event.
+245:    m_ptrManagedStrongAssemblyLoadContext = (INT_PTR)NULL;
+250:    VERIFY(GetAssemblyLoadContext() != (INT_PTR)NULL);
+251:    VERIFY(m_ptrManagedStrongAssemblyLoadContext != (INT_PTR)NULL);
+253:    // This method is called to release the weak and strong handles on the managed AssemblyLoadContext
+255:    OBJECTHANDLE handle = reinterpret_cast<OBJECTHANDLE>(GetAssemblyLoadContext());
+257:    handle = reinterpret_cast<OBJECTHANDLE>(m_ptrManagedStrongAssemblyLoadContext);
+259:    SetAssemblyLoadContext((INT_PTR)NULL);
+
+src/coreclr\binder\bindertracing.cpp
+43:            request.AssemblyLoadContext,
+44:            request.RequestingAssemblyLoadContext,
+73:            request.AssemblyLoadContext,
+74:            request.RequestingAssemblyLoadContext,
+100:            binder->GetNameForDiagnostics(request.RequestingAssemblyLoadContext);
+103:        AssemblyBinder::GetNameForDiagnosticsFromSpec(spec, request.AssemblyLoadContext);
+
+src/coreclr\binder\assemblybindercommon.cpp
+30:extern HRESULT RuntimeInvokeHostAssemblyResolver(INT_PTR pAssemblyLoadContextToBindWithin,
+293:            StackSString sTrustedPlatformAssemblies = Configuration::GetKnobStringValue(W("TRUSTED_PLATFORM_ASSEMBLIES"));
+1150:HRESULT AssemblyBinderCommon::BindUsingHostAssemblyResolver(/* in */ INT_PTR pAssemblyLoadContextToBindWithin,
+1158:    _ASSERTE(pAssemblyLoadContextToBindWithin != (INT_PTR)NULL);
+1160:    // RuntimeInvokeHostAssemblyResolver will perform steps 2-4 of CustomAssemblyBinder::BindAssemblyByName.
+1162:    hr = RuntimeInvokeHostAssemblyResolver(pAssemblyLoadContextToBindWithin,
+1300:                pBinder->SetAssemblyLoadContext((INT_PTR)NULL);
+
+src/coreclr\System.Private.CoreLib\src\System\Runtime\Loader\AssemblyLoadContext.CoreCLR.cs
+12:    public partial class AssemblyLoadContext
+14:        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "AssemblyNative_InitializeAssemblyLoadContext")]
+15:        private static partial IntPtr InitializeAssemblyLoadContext(IntPtr ptrAssemblyLoadContext, [MarshalAs(UnmanagedType.Bool)] bool fRepresentsTPALoadContext, [MarshalAs(UnmanagedType.Bool)] bool isCollectible);
+17:        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "AssemblyNative_PrepareForAssemblyLoadContextRelease")]
+18:        private static partial void PrepareForAssemblyLoadContextRelease(IntPtr ptrNativeAssemblyBinder, IntPtr ptrAssemblyLoadContextStrong);
+47:        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "AssemblyNative_TraceResolvingHandlerInvoked", StringMarshalling = StringMarshalling.Utf16)]
+49:        internal static partial bool TraceResolvingHandlerInvoked(string assemblyName, string handlerName, string? alcName, string? resultAssemblyName, string? resultAssemblyPath);
+67:            LoadFromPath(_nativeAssemblyLoadContext, assemblyPath, nativeImagePath, ObjectHandleOnStack.Create(ref loadedAssembly));
+78:                LoadFromStream(_nativeAssemblyLoadContext, new IntPtr(ptrAssembly), arrAssembly.Length,
+103:                    _nativeAssemblyLoadContext,
+113:        private static RuntimeAssembly? ResolveSatelliteAssembly(IntPtr gchAssemblyLoadContext, AssemblyName assemblyName)
+115:            AssemblyLoadContext context = (AssemblyLoadContext)(GCHandle.FromIntPtr(gchAssemblyLoadContext).Target)!;
+123:        private static IntPtr ResolveUnmanagedDll(string unmanagedDllName, IntPtr gchAssemblyLoadContext)
+125:            AssemblyLoadContext context = (AssemblyLoadContext)(GCHandle.FromIntPtr(gchAssemblyLoadContext).Target)!;
+129:        // This method is invoked by the VM to resolve a native library using the ResolvingUnmanagedDll event
+131:        private static IntPtr ResolveUnmanagedDllUsingEvent(string unmanagedDllName, Assembly assembly, IntPtr gchAssemblyLoadContext)
+133:            AssemblyLoadContext context = (AssemblyLoadContext)(GCHandle.FromIntPtr(gchAssemblyLoadContext).Target)!;
+137:        // This method is invoked by the VM to resolve an assembly reference using the Resolving event
+139:        private static RuntimeAssembly? ResolveUsingResolvingEvent(IntPtr gchAssemblyLoadContext, AssemblyName assemblyName)
+141:            AssemblyLoadContext context = (AssemblyLoadContext)(GCHandle.FromIntPtr(gchAssemblyLoadContext).Target)!;
+150:        public static AssemblyLoadContext? GetLoadContext(Assembly assembly)
+157:            AssemblyLoadContext? loadContextForAssembly = null;
+161:                IntPtr ptrAssemblyLoadContext = GetLoadContextForAssembly(new QCallAssembly(ref runtimeAssembly));
+162:                if (ptrAssemblyLoadContext == IntPtr.Zero)
+170:                    loadContextForAssembly = (AssemblyLoadContext)(GCHandle.FromIntPtr(ptrAssemblyLoadContext).Target)!;
+186:            InternalStartProfile(profile, _nativeAssemblyLoadContext);
+
+src/coreclr\vm\virtualcallstub.h
+351:    static BOOL isResolvingStubStatic(PCODE addr)
+1151:        _ASSERTE(VirtualCallStubManager::isResolvingStubStatic((PCODE)s));
+1166:        _ASSERTE(VirtualCallStubManager::isResolvingStubStatic((PCODE)contents));
+
+src/coreclr\vm\virtualcallstub.cpp
+1429:        _ASSERTE(isResolvingStubStatic(resolveHolder->stub()->resolveEntryPoint()));
+2780:    if (isResolvingStubStatic(prior))
+
+src/coreclr\vm\vars.hpp
+108:        class AssemblyLoadContextBaseObject* m_asAssemblyLoadContextBase;
+
+src/coreclr\inc\sospriv.idl
+441:    HRESULT GetAssemblyLoadContext(CLRDATA_ADDRESS methodTable, CLRDATA_ADDRESS* assemblyLoadContext);
+
+src/coreclr\debug\ee\debuggermodule.cpp
+116:// This occurs in response to the finalization of an unloaded AssemblyLoadContext.
+
+src/coreclr\gc\env\etmdummy.h
+416:#define FireEtwAssemblyLoadContextResolvingHandlerInvoked(ClrInstanceId, assemblyName, handlerName, alcName, resultAssemblyName, resultAssemblyPath) 0
+
+src/coreclr\System.Private.CoreLib\src\Internal\Runtime\InteropServices\InMemoryAssemblyLoader.PlatformNotSupported.cs
+14:        /// Loads into an isolated AssemblyLoadContext an assembly that has already been loaded into memory by the OS loader as a native module.
+
+src/coreclr\System.Private.CoreLib\src\Internal\Runtime\InteropServices\InMemoryAssemblyLoader.cs
+24:        /// into an isolated AssemblyLoadContext.
+67:            LoadInMemoryAssemblyInContextImpl(moduleHandle, assemblyPath, (loadContext == IntPtr.Zero) ? AssemblyLoadContext.Default : null);
+71:        private static void LoadInMemoryAssemblyInContextImpl(IntPtr moduleHandle, IntPtr assemblyPath, AssemblyLoadContext? alc = null)
+82:            else if (alc == AssemblyLoadContext.Default)
+85:                AssemblyLoadContext.Default.Resolving +=
+
+src/coreclr\System.Private.CoreLib\src\Internal\Runtime\InteropServices\ComActivator.cs
+108:        private static readonly Dictionary<string, AssemblyLoadContext> s_assemblyLoadContexts = new Dictionary<string, AssemblyLoadContext>(StringComparer.InvariantCultureIgnoreCase);
+415:                AssemblyLoadContext alc = GetALC(cxt.AssemblyPath, cxt.IsolatedContext);
+434:        private static AssemblyLoadContext GetALC(string assemblyPath, bool isolatedContext)
+436:            AssemblyLoadContext? alc;
+450:                alc = AssemblyLoadContext.Default;
+456:                        AssemblyLoadContext.Default.Resolving +=
+
+src/coreclr\System.Private.CoreLib\src\System\Reflection\TypeNameResolver.CoreCLR.cs
+188:                    _suppressContextualReflectionContext ? null : AssemblyLoadContext.CurrentContextualReflectionContext,
+362:            RuntimeAssembly? resolvedAssembly = AssemblyLoadContext.OnTypeResolve(requestingAssembly, parsedName.FullName);
+
+src/coreclr\ilasm\writer.cpp
+877:        if(m_fReportProgress) printf("Resolving local member refs: ");
+
+src/coreclr\inc\corinfo.h
+1362:    CORINFO_CALLINFO_LDFTN          = 0x0020,   // Resolving target of LDFTN
+
+src/coreclr\System.Private.CoreLib\src\System\Reflection\RuntimeAssembly.cs
+345:        internal static RuntimeAssembly InternalLoad(string assemblyName, ref StackCrawlMark stackMark, AssemblyLoadContext? assemblyLoadContext = null)
+350:                                                            AssemblyLoadContext? assemblyLoadContext = null,
+
+src/coreclr\debug\di\module.cpp
+1876://    within that scope. Resolving means:
+
+src/coreclr\hosts\coreshim\ComActivation.cpp
+21:            "APP_PATHS",
+22:            "TRUSTED_PLATFORM_ASSEMBLIES",
+
+src/coreclr\pal\prebuilt\inc\sospriv.h
+2692:        virtual HRESULT STDMETHODCALLTYPE GetAssemblyLoadContext(
+2746:        HRESULT ( STDMETHODCALLTYPE *GetAssemblyLoadContext )(
+2788:#define ISOSDacInterface8_GetAssemblyLoadContext(This,methodTable,assemblyLoadContext) \
+2789:    ( (This)->lpVtbl -> GetAssemblyLoadContext(This,methodTable,assemblyLoadContext) )
+
+src/coreclr\hosts\corerun\corerun.cpp
+75:    // - PROPERTY: corerun will pass the paths vias the TRUSTED_PLATFORM_ASSEMBLIES property
+340:        // Use the TRUSTED_PLATFORM_ASSEMBLIES property to pass the app assemblies to the runtime.
+417:    // TRUSTED_PLATFORM_ASSEMBLIES
+419:    propertyKeys.push_back("TRUSTED_PLATFORM_ASSEMBLIES");
+422:    // APP_PATHS
+424:    propertyKeys.push_back("APP_PATHS");
+
+src/coreclr\System.Private.CoreLib\src\System\Reflection\Emit\RuntimeAssemblyBuilder.cs
+57:            AssemblyLoadContext assemblyLoadContext =
+58:                (AssemblyLoadContext.CurrentContextualReflectionContext ?? AssemblyLoadContext.GetLoadContext(callingAssembly)) ??
+86:                                 AssemblyLoadContext assemblyLoadContext,
+122:        private static unsafe RuntimeAssembly CreateDynamicAssembly(AssemblyLoadContext assemblyLoadContext, AssemblyName name, AssemblyBuilderAccess access)
+160:            AssemblyLoadContext assemblyLoadContext,
+
+src/coreclr\System.Private.CoreLib\src\System\Reflection\Assembly.CoreCLR.cs
+22:            return RuntimeAssembly.InternalLoad(assemblyString, ref stackMark, AssemblyLoadContext.CurrentContextualReflectionContext);
+37:                return RuntimeAssembly.InternalLoad(partialName, ref stackMark, AssemblyLoadContext.CurrentContextualReflectionContext);
+53:            return RuntimeAssembly.InternalLoad(assemblyRef, ref stackMark, AssemblyLoadContext.CurrentContextualReflectionContext);
+
+src/coreclr\tools\runincontext\runincontext.cs
+45:        Console.WriteLine("    /delegateload             Delegate the AssemblyLoadContext.Load to a secondary AssemblyLoadContext");
+138:abstract class TestAssemblyLoadContextBase : AssemblyLoadContext
+140:    public TestAssemblyLoadContextBase() : base(true)
+150:class TestAssemblyLoadContext : TestAssemblyLoadContextBase
+156:    public TestAssemblyLoadContext(string assemblyDirectory, string referencesDirectory, List<WeakReference> assemblyReferences)
+190:class TestAssemblyLoadContextDelegating : TestAssemblyLoadContextBase
+192:    public TestAssemblyLoadContextBase _delegateContext;
+194:    public TestAssemblyLoadContextDelegating(TestAssemblyLoadContextBase delegateContext)
+392:        TestAssemblyLoadContextBase testAlc = new TestAssemblyLoadContext(_input.AssemblyPath, _input.ReferencesPath, assemblyReferences);
+397:            testAlc = new TestAssemblyLoadContextDelegating(testAlc);
+
+src/coreclr\vm\assemblyspec.cpp
+318:        // If we have been asked to use the fallback load context binder (currently only supported for AssemblyLoadContext.LoadFromAssemblyName),
+331:        // 3) AssemblyLoadContext.LoadFromAssemblyName
+382:    PEAssemblyHolder pFile(pDomain->BindAssemblySpec(this, fThrowOnFileNotFound));
+619:    // attempted to be explicitly bound using AssemblyLoadContext LoadFrom* methods.
+941:            // Assemblies loaded with AssemblyLoadContext need to use a different heap if
+
+src/coreclr\vm\qcallentrypoints.cpp
+256:    DllImportEntry(AssemblyNative_InitializeAssemblyLoadContext)
+257:    DllImportEntry(AssemblyNative_PrepareForAssemblyLoadContextRelease)
+264:    DllImportEntry(AssemblyNative_TraceResolvingHandlerInvoked)
+
+src/coreclr\vm\assemblynative.hpp
+113:extern "C" INT_PTR QCALLTYPE AssemblyNative_InitializeAssemblyLoadContext(INT_PTR ptrAssemblyLoadContext, BOOL fRepresentsTPALoadContext, BOOL fIsCollectible);
+115:extern "C" void QCALLTYPE AssemblyNative_PrepareForAssemblyLoadContextRelease(INT_PTR ptrNativeAssemblyBinder, INT_PTR ptrManagedStrongAssemblyLoadContext);
+132:extern "C" void QCALLTYPE AssemblyNative_TraceResolvingHandlerInvoked(LPCWSTR assemblyName, LPCWSTR handlerName, LPCWSTR alcName, LPCWSTR resultAssemblyName, LPCWSTR resultAssemblyPath);
+
+src/coreclr\vm\assemblynative.cpp
+204:            // Loading IJW assemblies into a collectible AssemblyLoadContext is not allowed
+249:        // Loading IJW assemblies into a collectible AssemblyLoadContext is not allowed
+1171:extern "C" INT_PTR QCALLTYPE AssemblyNative_InitializeAssemblyLoadContext(INT_PTR ptrAssemblyLoadContext, BOOL fRepresentsTPALoadContext, BOOL fIsCollectible)
+1179:    // We do not need to take a lock since this method is invoked from the ctor of AssemblyLoadContext managed type and
+1196:            // Create a new AssemblyLoaderAllocator for an AssemblyLoadContext
+1223:        IfFailThrow(CustomAssemblyBinder::SetupContext(pDefaultBinder, loaderAllocator, loaderAllocatorHandle, ptrAssemblyLoadContext, &pCustomBinder));
+1230:        _ASSERTE(pDefaultBinder->GetAssemblyLoadContext() == (INT_PTR)NULL);
+1233:        pDefaultBinder->SetAssemblyLoadContext(ptrAssemblyLoadContext);
+1243:extern "C" void QCALLTYPE AssemblyNative_PrepareForAssemblyLoadContextRelease(INT_PTR ptrNativeAssemblyBinder, INT_PTR ptrManagedStrongAssemblyLoadContext)
+1254:        reinterpret_cast<CustomAssemblyBinder *>(ptrNativeAssemblyBinder)->PrepareForLoadContextRelease(ptrManagedStrongAssemblyLoadContext);
+1265:    INT_PTR ptrAssemblyLoadContext = 0;
+1276:        ptrAssemblyLoadContext = pAssemblyBinder->GetAssemblyLoadContext();
+1277:        _ASSERTE(ptrAssemblyLoadContext != (INT_PTR)NULL);
+1282:    return ptrAssemblyLoadContext;
+1321:extern "C" void QCALLTYPE AssemblyNative_TraceResolvingHandlerInvoked(LPCWSTR assemblyName, LPCWSTR handlerName, LPCWSTR alcName, LPCWSTR resultAssemblyName, LPCWSTR resultAssemblyPath)
+1327:    FireEtwAssemblyLoadContextResolvingHandlerInvoked(GetClrInstanceId(), assemblyName, handlerName, alcName, resultAssemblyName, resultAssemblyPath);
+
+src/coreclr\vm\assemblybinder.h
+21:    HRESULT BindAssemblyByName(AssemblyNameData* pAssemblyNameData, BINDER_SPACE::Assembly** ppAssembly);
+40:    INT_PTR GetAssemblyLoadContext()
+42:        return m_ptrAssemblyLoadContext;
+45:    void SetAssemblyLoadContext(INT_PTR ptrManagedDefaultBinderInstance)
+47:        m_ptrAssemblyLoadContext = ptrManagedDefaultBinderInstance;
+126:    // A GC handle to the managed AssemblyLoadContext.
+127:    // It is a long weak handle for collectible AssemblyLoadContexts and strong handle for non-collectible ones.
+128:    INT_PTR m_ptrAssemblyLoadContext;
+137:    static constexpr size_t AssemblyLoadContext = offsetof(AssemblyBinder, m_ptrAssemblyLoadContext);
+
+src/coreclr\debug\daccess\request.cpp
+5015:HRESULT ClrDataAccess::GetAssemblyLoadContext(CLRDATA_ADDRESS methodTable, CLRDATA_ADDRESS* assemblyLoadContext)
+5027:    INT_PTR AssemblyLoadContextHandle = pBinder->GetAssemblyLoadContext();
+5029:    TADDR AssemblyLoadContextAddr = 0;
+5030:    if (AssemblyLoadContextHandle != 0)
+5032:        DacReadAll(AssemblyLoadContextHandle,&AssemblyLoadContextAddr,sizeof(TADDR),true);
+5035:    *assemblyLoadContext = TO_CDADDR(AssemblyLoadContextAddr);
+
+src/coreclr\vm\assemblybinder.cpp
+11:HRESULT AssemblyBinder::BindAssemblyByName(AssemblyNameData* pAssemblyNameData,
+171:    if (managedALC == GetAppDomain()->GetDefaultBinder()->GetAssemblyLoadContext())
+208:        GetNameForDiagnosticsFromManagedALC(GetAssemblyLoadContext(), alcName);
+
+src/coreclr\debug\daccess\dacimpl.h
+1189:    virtual HRESULT STDMETHODCALLTYPE GetAssemblyLoadContext(CLRDATA_ADDRESS methodTable, CLRDATA_ADDRESS* assemblyLoadContext);
+
+src/coreclr\vm\pgo.cpp
+897:                        // Resolving types and methods here can invoke managed code where the
+
+src/coreclr\vm\peassembly.cpp
+498:    RETURN GetAppDomain()->BindAssemblySpec(&spec, TRUE);
+
+src/coreclr\vm\ceeload.h
+574:    // Resolving
+
+src/coreclr\tools\Common\JitInterface\CorInfoTypes.cs
+406:        CORINFO_CALLINFO_LDFTN = 0x0020, // Resolving target of LDFTN
+
+src/coreclr\vm\ceeload.cpp
+2478:        // invoking the custom AssemblyLoadContext implementation that returned a reference to an assembly bound to a different
+2479:        // AssemblyLoadContext implementation.
+
+src/coreclr\vm\appdomain.hpp
+1145:    PEAssembly * BindAssemblySpec(
+
+src/coreclr\vm\object.h
+1436:// AssemblyLoadContextBaseObject
+1437:// This class is the base class for AssemblyLoadContext
+1442:class AssemblyLoadContextBaseObject : public Object
+1456:    INT_PTR       _nativeAssemblyLoadContext;
+1467:    INT_PTR       _nativeAssemblyLoadContext;
+1473:    AssemblyLoadContextBaseObject() { LIMITED_METHOD_CONTRACT; }
+1474:   ~AssemblyLoadContextBaseObject() { LIMITED_METHOD_CONTRACT; }
+1477:    INT_PTR GetNativeAssemblyBinder() { LIMITED_METHOD_CONTRACT; return _nativeAssemblyLoadContext; }
+1521:typedef REF<AssemblyLoadContextBaseObject> ASSEMBLYLOADCONTEXTREF;
+1565:typedef PTR_AssemblyLoadContextBaseObject ASSEMBLYLOADCONTEXTREF;
+
+src/coreclr\vm\appdomain.cpp
+3147:PEAssembly * AppDomain::BindAssemblySpec(
+3324:} // AppDomain::BindAssemblySpec
+4119:HRESULT RuntimeInvokeHostAssemblyResolver(INT_PTR pAssemblyLoadContextToBindWithin, BINDER_SPACE::AssemblyName *pAssemblyName, DefaultAssemblyBinder *pDefaultBinder, AssemblyBinder *pBinder, BINDER_SPACE::Assembly **ppLoadedAssembly)
+4149:    BinderTracing::ResolutionAttemptedOperation tracer{pAssemblyName, 0 /*binderID*/, pAssemblyLoadContextToBindWithin, hr};
+4163:            // Step 2 (of CustomAssemblyBinder::BindAssemblyByName) - Invoke Load method
+4165:            tracer.GoToStage(BinderTracing::ResolutionAttemptedOperation::Stage::AssemblyLoadContextLoad);
+4173:                PtrToArgSlot(pAssemblyLoadContextToBindWithin), // IntPtr for managed assembly load context instance
+4186:            // Step 3 (of CustomAssemblyBinder::BindAssemblyByName)
+4189:                tracer.GoToStage(BinderTracing::ResolutionAttemptedOperation::Stage::DefaultAssemblyLoadContextFallback);
+4209:            // Step 4 (of CustomAssemblyBinder::BindAssemblyByName)
+4220:                PtrToArgSlot(pAssemblyLoadContextToBindWithin), // IntPtr for managed assembly load context instance
+4237:            // Step 5 (of CustomAssemblyBinder::BindAssemblyByName)
+4240:            // attempt to resolve it using the Resolving event.
+4242:            tracer.GoToStage(BinderTracing::ResolutionAttemptedOperation::Stage::AssemblyLoadContextResolvingEvent);
+4249:                PtrToArgSlot(pAssemblyLoadContextToBindWithin), // IntPtr for managed assembly load context instance
+4266:            // If we are here, assembly was successfully resolved via Load or Resolving events.
+4292:                    // The AssemblyLoadContext for which we are resolving the Assembly is not collectible.
+
+src/coreclr\vm\nativelibrary.cpp
+322:    NATIVE_LIBRARY_HANDLE LoadNativeLibraryViaAssemblyLoadContext(Assembly * pAssembly, PCWSTR wszLibName)
+348:        //        Call System.Runtime.Loader.AssemblyLoadContext.ResolveUnmanagedDll to give
+359:        INT_PTR ptrAssemblyLoadContext = pCurrentBinder->GetAssemblyLoadContext();
+361:        // Prepare to invoke  System.Runtime.Loader.AssemblyLoadContext.ResolveUnmanagedDll method.
+365:        args[ARGNUM_1]  = PTR_TO_ARGHOLDER(ptrAssemblyLoadContext);
+375:    // Return the AssemblyLoadContext for an assembly
+376:    INT_PTR GetAssemblyLoadContext(Assembly* pAssembly)
+381:        return pBinder->GetAssemblyLoadContext();
+384:    NATIVE_LIBRARY_HANDLE LoadNativeLibraryViaAssemblyLoadContextEvent(Assembly * pAssembly, PCWSTR wszLibName)
+388:        INT_PTR ptrAssemblyLoadContext = GetAssemblyLoadContext(pAssembly);
+389:        if (ptrAssemblyLoadContext == 0)
+408:        // Prepare to invoke  System.Runtime.Loader.AssemblyLoadContext.ResolveUnmanagedDllUsingEvent method
+409:        // While ResolveUnmanagedDllUsingEvent() could compute the AssemblyLoadContext using the AssemblyRef
+410:        // argument, it will involve another pInvoke to the runtime. So AssemblyLoadContext is passed in
+416:        args[ARGNUM_2] = PTR_TO_ARGHOLDER(ptrAssemblyLoadContext);
+788:    // Resolve using the AssemblyLoadContext.LoadUnmanagedDll implementation
+789:    hmod = LoadNativeLibraryViaAssemblyLoadContext(callingAssembly, libraryName);
+815:    // Resolve using the AssemblyLoadContext.ResolvingUnmanagedDll event
+816:    hmod = LoadNativeLibraryViaAssemblyLoadContextEvent(callingAssembly, libraryName);
+856:        hmod = LoadNativeLibraryViaAssemblyLoadContext(pAssembly, wszLibName);
+876:        hmod = LoadNativeLibraryViaAssemblyLoadContextEvent(pAssembly, wszLibName);
+
+src/coreclr\vm\ClrEtwAll.man
+414:                            <opcode name="AssemblyLoadContextResolvingHandlerInvoked" message="$(string.RuntimePublisher.AssemblyLoadContextResolvingHandlerInvokedOpcodeMessage)" symbol="CLR_ALC_RESOLVING_HANDLER_INVOKED_OPCODE" value="12"/>
+574:                      <map value="0x1" message="$(string.RuntimePublisher.ResolutionAttempted.AssemblyLoadContextLoad)"/>
+576:                      <map value="0x3" message="$(string.RuntimePublisher.ResolutionAttempted.DefaultAssemblyLoadContextFallback)"/>
+578:                      <map value="0x5" message="$(string.RuntimePublisher.ResolutionAttempted.AssemblyLoadContextResolvingEvent)"/>
+2039:                        <data name="AssemblyLoadContext" inType="win:UnicodeString" />
+2040:                        <data name="RequestingAssemblyLoadContext" inType="win:UnicodeString" />
+2047:                                <AssemblyLoadContext> %5 </AssemblyLoadContext>
+2048:                                <RequestingAssemblyLoadContext> %6 </RequestingAssemblyLoadContext>
+2058:                        <data name="AssemblyLoadContext" inType="win:UnicodeString" />
+2059:                        <data name="RequestingAssemblyLoadContext" inType="win:UnicodeString" />
+2070:                                <AssemblyLoadContext> %5 </AssemblyLoadContext>
+2071:                                <RequestingAssemblyLoadContext> %6 </RequestingAssemblyLoadContext>
+2084:                        <data name="AssemblyLoadContext" inType="win:UnicodeString" />
+2094:                                <AssemblyLoadContext> %4 </AssemblyLoadContext>
+2103:                    <template tid="AssemblyLoadContextResolvingHandlerInvoked">
+2107:                        <data name="AssemblyLoadContext" inType="win:UnicodeString" />
+2111:                            <AssemblyLoadContextResolvingHandlerInvoked xmlns="myNs">
+2115:                                <AssemblyLoadContext> %4 </AssemblyLoadContext>
+2118:                            </AssemblyLoadContextResolvingHandlerInvoked>
+4279:                    <event value="293" version="0" level="win:Informational"  template="AssemblyLoadContextResolvingHandlerInvoked"
+4280:                           keywords ="AssemblyLoaderKeyword" opcode="AssemblyLoadContextResolvingHandlerInvoked"
+4282:                           symbol="AssemblyLoadContextResolvingHandlerInvoked" message="$(string.RuntimePublisher.AssemblyLoadContextResolvingHandlerInvokedEventMessage)"/>
+8691:                <string id="RuntimePublisher.AssemblyLoadStartEventMessage" value="ClrInstanceID=%1;%nAssemblyName=%2;%nAssemblyPath=%3;%nRequestingAssembly=%4;%nAssemblyLoadContext=%5;%nRequestingAssemblyLoadContext=%6" />
+8692:                <string id="RuntimePublisher.AssemblyLoadStopEventMessage" value="ClrInstanceID=%1;%nAssemblyName=%2;%nAssemblyPath=%3;%nRequestingAssembly=%4;%nAssemblyLoadContext=%5;%nRequestingAssemblyLoadContext=%6;%nSuccess=%7;%nResultAssemblyName=%8;%nResultAssemblyPath=%9;%nCached=%10" />
+8693:                <string id="RuntimePublisher.AssemblyLoadContextResolvingHandlerInvokedEventMessage" value="ClrInstanceID=%1;%nAssemblyName=%2;%nHandlerName=%3;%nAssemblyLoadContext=%4;%nResultAssemblyName=%5;%nResultAssemblyPath=%6" />
+8699:                <string id="RuntimePublisher.ResolutionAttemptedEventMessage" value="ClrInstanceID=%1;%nAssemblyName=%2;%nStage=%3;%nAssemblyLoadContext=%4;%nResult=%5;%nResultAssemblyName=%6;%nResultAssemblyPath=%7;%nErrorMessage=%8" />
+9093:                <string id="RuntimePublisher.ResolutionAttempted.AssemblyLoadContextLoad" value="AssemblyLoadContextLoad"/>
+9095:                <string id="RuntimePublisher.ResolutionAttempted.DefaultAssemblyLoadContextFallback" value="DefaultAssemblyLoadContextFallback" />
+9097:                <string id="RuntimePublisher.ResolutionAttempted.AssemblyLoadContextResolvingEvent" value="AssemblyLoadContextResolvingEvent" />
+9401:                <string id="RuntimePublisher.AssemblyLoadContextResolvingHandlerInvokedOpcodeMessage" value="AssemblyLoadContextResolvingHandlerInvoked" />
+
+src/coreclr\vm\method.cpp
+2203:        THROWS;                 // Resolving a generic virtual method can throw
+
+src/coreclr\vm\comutilnative.cpp
+95:        PTRARRAYREF keepAliveArray = NULL; // Object array of Managed Resolvers / AssemblyLoadContexts
+
+src/coreclr\vm\common.h
+110:typedef DPTR(class AssemblyLoadContextBaseObject) PTR_AssemblyLoadContextBaseObject;
+
+src/coreclr\nativeaot\System.Private.CoreLib\src\System.Private.CoreLib.csproj
+214:    <Compile Include="System\Runtime\Loader\AssemblyLoadContext.NativeAot.cs" />
+
+src/coreclr\vm\loaderallocator.hpp
+762:    virtual void ReleaseAssemblyLoadContext() {}
+972:    virtual void ReleaseAssemblyLoadContext();
+
+src/coreclr\vm\loaderallocator.cpp
+603:        pDomainLoaderAllocatorDestroyIterator->ReleaseAssemblyLoadContext();
+2103:void AssemblyLoaderAllocator::ReleaseAssemblyLoadContext()
+
+src/coreclr\vm\ecalllist.h
+172:FCFuncStart(gAssemblyLoadContextFuncs)
+382:FCClassElement("AssemblyLoadContext", "System.Runtime.Loader", gAssemblyLoadContextFuncs)
+
+src/coreclr\vm\datadescriptor\datadescriptor.inc
+212:CDAC_TYPE_FIELD(AssemblyBinder, /*pointer*/, AssemblyLoadContext, cdac_data<AssemblyBinder>::AssemblyLoadContext)
+
+src/coreclr\vm\corhost.cpp
+596:        if (u16_strcmp(pPropertyNames[i], _T(HOST_PROPERTY_TRUSTED_PLATFORM_ASSEMBLIES)) == 0)
+606:        if (u16_strcmp(pPropertyNames[i], _T(HOST_PROPERTY_APP_PATHS)) == 0)
+
+src/coreclr\vm\corelib.h
+1005:DEFINE_CLASS_U(Loader,             AssemblyLoadContext,           AssemblyLoadContextBaseObject)
+1006:DEFINE_FIELD_U(_unloadLock,                 AssemblyLoadContextBaseObject, _unloadLock)
+1007:DEFINE_FIELD_U(_resolvingUnmanagedDll,      AssemblyLoadContextBaseObject, _resolvingUnmanagedDll)
+1008:DEFINE_FIELD_U(_resolving,                  AssemblyLoadContextBaseObject, _resolving)
+1009:DEFINE_FIELD_U(_unloading,                  AssemblyLoadContextBaseObject, _unloading)
+1010:DEFINE_FIELD_U(_name,                       AssemblyLoadContextBaseObject, _name)
+1011:DEFINE_FIELD_U(_nativeAssemblyLoadContext,  AssemblyLoadContextBaseObject, _nativeAssemblyLoadContext)
+1012:DEFINE_FIELD_U(_id,                         AssemblyLoadContextBaseObject, _id)
+1013:DEFINE_FIELD_U(_state,                      AssemblyLoadContextBaseObject, _state)
+1014:DEFINE_FIELD_U(_isCollectible,              AssemblyLoadContextBaseObject, _isCollectible)
+1015:DEFINE_CLASS(ASSEMBLYLOADCONTEXT,  Loader,                AssemblyLoadContext)
+1019:DEFINE_METHOD(ASSEMBLYLOADCONTEXT,  RESOLVEUSINGEVENT,             ResolveUsingResolvingEvent,    SM_IntPtr_AssemblyName_RetAssembly)
+
+src/coreclr\vm\coreassemblyspec.cpp
+66:        hr = pBinder->BindAssemblyByName(&assemblyNameData, &pPrivAsm);
+
+src/coreclr\nativeaot\System.Private.CoreLib\src\System\Runtime\Loader\AssemblyLoadContext.NativeAot.cs
+12:    public partial class AssemblyLoadContext
+22:        private static IntPtr InitializeAssemblyLoadContext(IntPtr ptrAssemblyLoadContext, bool fRepresentsTPALoadContext, bool isCollectible)
+27:        private static void PrepareForAssemblyLoadContextRelease(IntPtr ptrNativeAssemblyLoadContext, IntPtr ptrAssemblyLoadContextStrong)
+31:        public static AssemblyLoadContext? GetLoadContext(Assembly assembly)
+
+src/coreclr\tools\aot\ILCompiler.Trimming.Tests\TestCasesRunner\MemberAssertionsCollector.cs
+48:            foreach (Assembly assembly in AssemblyLoadContext.Default.Assemblies)
+
+src/coreclr\nativeaot\System.Private.CoreLib\src\Internal\Runtime\CompilerHelpers\InteropHelpers.cs
+323:                    // Built-in rules didn't resolve the library. Use AssemblyLoadContext as a last chance attempt.
+324:                    AssemblyLoadContext loadContext = AssemblyLoadContext.GetLoadContext(callingAssembly)!;
+
+src/coreclr\nativeaot\System.Private.CoreLib\src\System\Reflection\Metadata\AssemblyExtensions.cs
+15:        //   - The metadata blob pointer will remain valid as long as the AssemblyLoadContext with which the assembly is
+
+src/coreclr\jit\smallhash.h
+115:// Resolving collisions using a bucket chain avoids the primary clustering
+
+src/coreclr\tools\aot\ILCompiler.ReadyToRun\Compiler\DependencyAnalysis\ReadyToRun\AttributePresenceFilterNode.cs
+52:                ReadCustomAttributeTypeNameWithoutResolving(customAttributeConstructorHandle, out customAttributeTypeNamespace, out customAttributeTypeName);
+209:        private void ReadCustomAttributeTypeNameWithoutResolving(EntityHandle customAttributeConstructorHandle, out string customAttributeTypeNamespace, out string customAttributeTypeName)
+
+src/coreclr\tools\aot\ILCompiler.Compiler\Compiler\CompilerTypeSystemContext.GeneratedAssembly.cs
+62:                Debug.Fail("Resolving a TypeRef in the compiler generated assembly?");
+   qwq@XSY  50    NacreCraft.Runtime  main   
+➜  rg -n -C 5 "DefaultAssemblyLoadContext|AssemblyLoadContext::Load|BindUsingAssemblyName|LoadFromAssemblyName" src/coreclr/vm src/coreclr/binder
+src/coreclr/binder\inc\defaultassemblybinder.h
+17-
+18-    HRESULT BindUsingPEImage(PEImage* pPEImage,
+19-        bool excludeAppPaths,
+20-        BINDER_SPACE::Assembly** ppAssembly) override;
+21-
+22:    HRESULT BindUsingAssemblyName(BINDER_SPACE::AssemblyName* pAssemblyName,
+23-        BINDER_SPACE::Assembly** ppAssembly) override;
+24-
+25-    AssemblyLoaderAllocator* GetLoaderAllocator() override
+26-    {
+27-        // Not supported by this binder
+
+src/coreclr/binder\defaultassemblybinder.cpp
+36-}
+37-
+38-// ============================================================================
+39-// DefaultAssemblyBinder implementation
+40-// ============================================================================
+41:HRESULT DefaultAssemblyBinder::BindUsingAssemblyName(BINDER_SPACE::AssemblyName *pAssemblyName,
+42-                                                     BINDER_SPACE::Assembly **ppAssembly)
+43-{
+44-    HRESULT hr = S_OK;
+45-    VALIDATE_ARG_RET(pAssemblyName != nullptr && ppAssembly != nullptr);
+46-
+
+src/coreclr/binder\inc\customassemblybinder.h
+19-
+20-    HRESULT BindUsingPEImage(PEImage* pPEImage,
+21-        bool excludeAppPaths,
+22-        BINDER_SPACE::Assembly** ppAssembly) override;
+23-
+24:    HRESULT BindUsingAssemblyName(BINDER_SPACE::AssemblyName* pAssemblyName,
+25-        BINDER_SPACE::Assembly** ppAssembly) override;
+26-
+27-    AssemblyLoaderAllocator* GetLoaderAllocator() override;
+28-
+29-    bool IsDefault() override
+
+src/coreclr/binder\customassemblybinder.cpp
+36-    }
+37-
+38-    return hr;
+39-}
+40-
+41:HRESULT CustomAssemblyBinder::BindUsingAssemblyName(BINDER_SPACE::AssemblyName* pAssemblyName,
+42-    BINDER_SPACE::Assembly** ppAssembly)
+43-{
+44-    // When LoadContext needs to resolve an assembly reference, it will go through the following lookup order:
+45-    //
+46-    // 1) Lookup the assembly within the LoadContext itself. If assembly is found, use it.
+
+src/coreclr/binder\inc\bindertracing.h
+80-        enum class Stage : uint16_t
+81-        {
+82-            FindInLoadContext = 0,
+83-            AssemblyLoadContextLoad = 1,
+84-            ApplicationAssemblies = 2,
+85:            DefaultAssemblyLoadContextFallback = 3,
+86-            ResolveSatelliteAssembly = 4,
+87-            AssemblyLoadContextResolvingEvent = 5,
+88-            AppDomainAssemblyResolveEvent = 6,
+89-            NotYetStarted = 0xffff, // Used as flag to not fire event; not present in value map
+90-        };
+
+src/coreclr/vm\assemblyspec.cpp
+313-        pParentAssemblyBinder = pParentPEAssembly->GetAssemblyBinder();
+314-    }
+315-
+316-    if (GetPreferFallbackBinder())
+317-    {
+318:        // If we have been asked to use the fallback load context binder (currently only supported for AssemblyLoadContext.LoadFromAssemblyName),
+319-        // then pretend we do not have any binder yet available.
+320-        _ASSERTE(GetFallbackBinderForRequestingAssembly() != NULL);
+321-        pParentAssemblyBinder = NULL;
+322-    }
+323-
+--
+326-        // If the parent assembly binder is not available, then we maybe dealing with one of the following
+327-        // assembly scenarios:
+328-        //
+329-        // 1) Domain Neutral assembly
+330-        // 2) Entrypoint assembly
+331:        // 3) AssemblyLoadContext.LoadFromAssemblyName
+332-        //
+333-        // For (1) and (2), we will need to bind against the DefaultContext binder (aka TPA Binder). This happens
+334-        // below if we do not find the parent assembly binder.
+335-        //
+336-        // For (3), fetch the fallback load context binder reference.
+
+src/coreclr/vm\assemblybinder.h
+18-{
+19-public:
+20-
+21-    HRESULT BindAssemblyByName(AssemblyNameData* pAssemblyNameData, BINDER_SPACE::Assembly** ppAssembly);
+22-    virtual HRESULT BindUsingPEImage(PEImage* pPEImage, bool excludeAppPaths, BINDER_SPACE::Assembly** ppAssembly) = 0;
+23:    virtual HRESULT BindUsingAssemblyName(BINDER_SPACE::AssemblyName* pAssemblyName, BINDER_SPACE::Assembly** ppAssembly) = 0;
+24-
+25-    /// <summary>
+26-    /// Get LoaderAllocator for binders that contain it. For other binders, return NULL.
+27-    /// </summary>
+28-    virtual AssemblyLoaderAllocator* GetLoaderAllocator() = 0;
+
+src/coreclr/vm\assemblybinder.cpp
+18-
+19-    ReleaseHolder<BINDER_SPACE::AssemblyName> pAssemblyName;
+20-    SAFE_NEW(pAssemblyName, BINDER_SPACE::AssemblyName);
+21-    IF_FAIL_GO(pAssemblyName->Init(*pAssemblyNameData));
+22-
+23:    hr = BindUsingAssemblyName(pAssemblyName, ppAssembly);
+24-
+25-Exit:
+26-    return hr;
+27-}
+28-
+
+src/coreclr/vm\appdomain.cpp
+4184-            hr = fResolvedAssembly ? S_OK : COR_E_FILENOTFOUND;
+4185-
+4186-            // Step 3 (of CustomAssemblyBinder::BindAssemblyByName)
+4187-            if (!fResolvedAssembly && !isSatelliteAssemblyRequest)
+4188-            {
+4189:                tracer.GoToStage(BinderTracing::ResolutionAttemptedOperation::Stage::DefaultAssemblyLoadContextFallback);
+4190-
+4191-                // If we could not resolve the assembly using Load method, then attempt fallback with TPA Binder.
+4192-                // Since TPA binder cannot fallback to itself, this fallback does not happen for binds within TPA binder.
+4193-                //
+4194-                // Switch to pre-emp mode before calling into the binder
+4195-                GCX_PREEMP();
+4196-                BINDER_SPACE::Assembly *pCoreCLRFoundAssembly = NULL;
+4197:                hr = pDefaultBinder->BindUsingAssemblyName(pAssemblyName, &pCoreCLRFoundAssembly);
+4198-                if (SUCCEEDED(hr))
+4199-                {
+4200-                    _ASSERTE(pCoreCLRFoundAssembly != NULL);
+4201-                    pResolvedAssembly = pCoreCLRFoundAssembly;
+4202-                    fResolvedAssembly = true;
+
+src/coreclr/vm\ClrEtwAll.man
+571-                    </valueMap>
+572-                    <valueMap name="ResolutionAttemptedStageMap">
+573-                      <map value="0x0" message="$(string.RuntimePublisher.ResolutionAttempted.FindInLoadContext)"/>
+574-                      <map value="0x1" message="$(string.RuntimePublisher.ResolutionAttempted.AssemblyLoadContextLoad)"/>
+575-                      <map value="0x2" message="$(string.RuntimePublisher.ResolutionAttempted.ApplicationAssemblies)"/>
+576:                      <map value="0x3" message="$(string.RuntimePublisher.ResolutionAttempted.DefaultAssemblyLoadContextFallback)"/>
+577-                      <map value="0x4" message="$(string.RuntimePublisher.ResolutionAttempted.ResolveSatelliteAssembly)"/>
+578-                      <map value="0x5" message="$(string.RuntimePublisher.ResolutionAttempted.AssemblyLoadContextResolvingEvent)"/>
+579-                      <map value="0x6" message="$(string.RuntimePublisher.ResolutionAttempted.AppDomainAssemblyResolveEvent)"/>
+580-                    </valueMap>
+581-                    <valueMap name="ResolutionAttemptedResultMap">
+--
+9090-                <string id="RuntimePublisher.KnownPathSource.PlatformResourceRootsMessage" value="PlatformResourceRoots" />
+9091-                <string id="RuntimePublisher.KnownPathSource.SatelliteSubdirectoryMessage" value="SatelliteSubdirectory" />
+9092-                <string id="RuntimePublisher.ResolutionAttempted.FindInLoadContext" value="FindInLoadContext" />
+9093-                <string id="RuntimePublisher.ResolutionAttempted.AssemblyLoadContextLoad" value="AssemblyLoadContextLoad"/>
+9094-                <string id="RuntimePublisher.ResolutionAttempted.ApplicationAssemblies" value="ApplicationAssemblies" />
+9095:                <string id="RuntimePublisher.ResolutionAttempted.DefaultAssemblyLoadContextFallback" value="DefaultAssemblyLoadContextFallback" />
+9096-                <string id="RuntimePublisher.ResolutionAttempted.ResolveSatelliteAssembly" value="ResolveSatelliteAssembly" />
+9097-                <string id="RuntimePublisher.ResolutionAttempted.AssemblyLoadContextResolvingEvent" value="AssemblyLoadContextResolvingEvent" />
+9098-                <string id="RuntimePublisher.ResolutionAttempted.AppDomainAssemblyResolveEvent" value="AppDomainAssemblyResolveEvent" />
+9099-                <string id="RuntimePublisher.ResolutionAttempted.Success" value="Success" />
+9100-                <string id="RuntimePublisher.ResolutionAttempted.AssemblyNotFound" value="AssemblyNotFound" />
+   qwq@XSY  50    NacreCraft.Runtime  main   
+➜  rg -n -C 3 "Processing TPA|Probed deps dir|Does not exist|Resolved|Adding.*TPA|TPA" src/native/corehost/hostpolicy
+src/native/corehost/hostpolicy\hostpolicy_context.cpp
+240-    // If this is a self-contained single-file bundle,
+241-    // System.Private.CoreLib.dll is expected to be within the bundle, unless it is explicitly excluded from the bundle.
+242-    // In all other cases,
+243:    // System.Private.CoreLib.dll is expected to be next to CoreCLR.dll - add its path to the TPA list.
+244-    if (!bundle::info_t::is_single_file_bundle() ||
+245-        bundle::runner_t::app()->probe(CORELIB_NAME) == nullptr)
+246-    {
+
+src/native/corehost/hostpolicy\deps_resolver.h
+205-    }
+206-
+207-private:
+208:    // Resolve order for TPA lookup.
+209-    bool resolve_tpa_list(
+210-        pal::string_t* output,
+211-        std::unordered_set<pal::string_t>* breadcrumb,
+--
+228-private:
+229-    const fx_definition_vector_t& m_fx_definitions;
+230-
+231:    // Resolved deps.json for each m_fx_definitions (corresponding indices)
+232-    std::vector<std::unique_ptr<deps_json_t>> m_fx_deps;
+233-
+234-    pal::string_t m_app_dir;
+
+src/native/corehost/hostpolicy\deps_resolver.cpp
+334-                // Look up rid specific assets without a local path specified in the rid folders.
+335-                if (entry.to_package_path(deps_dir, candidate, search_options | deps_entry_t::search_options::look_in_bundle))
+336-                {
+337:                    trace::verbose(_X("    Probed deps dir and matched '%s'"), candidate->c_str());
+338-                    return true;
+339-                }
+340-            }
+--
+345-                {
+346-                    // Bundles are expected to be RID-specific themselves, so RID-specific assets are not expected to be found in the bundle.
+347-                    assert(!entry.is_rid_specific || !found_in_bundle);
+348:                    trace::verbose(_X("    Probed deps dir and matched '%s'"), candidate->c_str());
+349-                    return true;
+350-                }
+351-            }
+--
+410-}
+411-
+412-/**
+413: *  Resolve the TPA assembly locations
+414- */
+415-bool deps_resolver_t::resolve_tpa_list(
+416-        pal::string_t* output,
+--
+433-            return true;
+434-        }
+435-
+436:        trace::info(_X("Processing TPA for deps entry [%s, %s, %s, local_path: %s] with fx level: %d"),
+437-            entry.library_name.c_str(), entry.library_version.c_str(), entry.asset.relative_path.c_str(), entry.asset.local_path.empty() ? _X("<not_set>") : entry.asset.local_path.c_str(), fx_level);
+438-
+439-        pal::string_t resolved_path;
+--
+444-            bool found_in_bundle = false;
+445-            if (probe_deps_entry(entry, deps_dir, fx_level, &resolved_path, found_in_bundle))
+446-            {
+447:                // Assemblies loaded directly from the bundle are not added to the TPA list.
+448-                // The runtime directly probes the bundle-manifest using a host-callback.
+449-                if (!found_in_bundle)
+450-                {
+--
+526-        }
+527-
+528-        // If the deps file wasn't present or has missing entries, then
+529:        // add the app local assemblies to the TPA. This is only valid
+530-        // in non-libhost scenarios (e.g. comhost).
+531-        if (!get_app_deps().exists())
+532-        {
+--
+869-
+870-
+871-// -----------------------------------------------------------------------------
+872:// Entrypoint to resolve TPA, native and resources path ordering to pass to CoreCLR.
+873-//
+874-//  Parameters:
+875-//     probe_paths       - Pointer to struct containing fields that will contain
+876-//                         resolved path ordering.
+877-//     breadcrumb        - set of breadcrumb paths - or null if no breadcrumbs should be collected.
+878://     ignore_missing_assemblies - if set to true, resolving TPA assemblies will not fail if an assembly can't be found on disk
+879-//                                 instead such entry will simply be ignored.
+880-//
+881-//
+
+src/native/corehost/hostpolicy\deps_entry.cpp
+94-    {
+95-        if (!pal::file_exists(candidate))
+96-        {
+97:            trace::verbose(_X("    Does not exist: %s"), candidate.c_str());
+98-            candidate.clear();
+99-            return false;
+100-        }
+--
+108-
+109-    // If a file is resolved to the servicing directory, mark it as disabled in the bundle.
+110-    // This step is necessary because runtime will try to resolve assemblies from the bundle
+111:    // before it uses the TPA. So putting the servicing entry into TPA is not enough, since runtime would
+112-    // resolve it from the bundle first anyway. Disabling the file's entry in the bundle
+113:    // ensures that the servicing entry in the TPA gets priority.
+114-    if (is_servicing && bundle::info_t::is_single_file_bundle())
+115-    {
+116-        bundle::runner_t* app = bundle::runner_t::mutable_app();
+   qwq@XSY  50    NacreCraft.Runtime  main   
+➜

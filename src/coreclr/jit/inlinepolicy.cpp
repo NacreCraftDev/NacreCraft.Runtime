@@ -926,7 +926,7 @@ void DefaultPolicy::DetermineProfitability(CORINFO_METHOD_INFO* methodInfo)
     JITDUMP("threshold=%d\n", threshold);
 
     const bool ncInlineAccepted = (m_CalleeNativeSizeEstimate <= threshold);
-    if (JitConfig.NcProfileTrace() != 0 && m_RootCompiler->compNcInlineHintMatched)
+    if (JitConfig.NcProfileTrace() != 0 && m_RootCompiler->NcInlineHintMatched())
     {
         printf("NCPROF: jit inline profitability calleeIL=%u multiplier=%g threshold=%d calleeSize=%d accepted=%d\n",
                m_CodeSize, m_Multiplier, threshold, m_CalleeNativeSizeEstimate, ncInlineAccepted ? 1 : 0);
@@ -1436,7 +1436,7 @@ void ExtendedDefaultPolicy::NoteInt(InlineObservation obs, int value)
                 JITDUMP("Callee has %s profile\n", m_HasProfileWeights ? "untrusted" : "no");
             }
 
-            const int ncInlineBoostMilli = m_RootCompiler->compNcInlineBoostMilli;
+            const int ncInlineBoostMilli = m_RootCompiler->GetNcInlineBoostMilli();
             if (ncInlineBoostMilli != 1000)
             {
                 uint64_t scaledSize =
@@ -1479,7 +1479,7 @@ void ExtendedDefaultPolicy::NoteInt(InlineObservation obs, int value)
                 SetNever(InlineObservation::CALLEE_TOO_MUCH_IL);
             }
 
-            if (JitConfig.NcProfileTrace() != 0 && m_RootCompiler->compNcInlineHintMatched)
+            if (JitConfig.NcProfileTrace() != 0 && m_RootCompiler->NcInlineHintMatched())
             {
                 printf("NCPROF: jit inline candidate calleeIL=%u maxIL=%u boostMilli=%d decision=%d\n",
                        m_CodeSize, maxCodeSize, ncInlineBoostMilli, static_cast<int>(m_Decision));
@@ -1878,7 +1878,8 @@ double ExtendedDefaultPolicy::DetermineMultiplier()
         //     for the whole caller.
         //
         const double profileTrustCoef = (double)JitConfig.JitExtDefaultPolicyProfTrust() / 10.0;
-        const double ncPgoWeight      = (double)m_RootCompiler->compNcPgoWeightMilli / 1000.0;
+        const int ncPgoWeightMilli    = m_RootCompiler->GetNcPgoWeightMilli();
+        const double ncPgoWeight      = (double)ncPgoWeightMilli / 1000.0;
         const double profileScale     = ((double)JitConfig.JitExtDefaultPolicyProfScale() / 10.0) * ncPgoWeight;
 
         if (m_RootCompiler->fgHaveTrustedProfileWeights())
@@ -1894,7 +1895,7 @@ double ExtendedDefaultPolicy::DetermineMultiplier()
         if (JitConfig.NcProfileTrace() != 0)
         {
             printf("NCPROF: jit pgo policy frequency=%g weightMilli=%d profileScale=%g multiplier=%g\n",
-                   m_ProfileFrequency, m_RootCompiler->compNcPgoWeightMilli, profileScale, multiplier);
+                   m_ProfileFrequency, ncPgoWeightMilli, profileScale, multiplier);
         }
     }
 
@@ -1947,9 +1948,10 @@ double ExtendedDefaultPolicy::DetermineMultiplier()
 
 #endif // DEBUG
 
-    if (m_RootCompiler->compNcInlineBoostMilli != 1000)
+    const int ncInlineBoostMilli = m_RootCompiler->GetNcInlineBoostMilli();
+    if (ncInlineBoostMilli != 1000)
     {
-        multiplier *= static_cast<double>(m_RootCompiler->compNcInlineBoostMilli) / 1000.0;
+        multiplier *= static_cast<double>(ncInlineBoostMilli) / 1000.0;
         JITDUMP("\nNacreCraft inline boost applied.  Multiplier increased to %g.", multiplier);
     }
 

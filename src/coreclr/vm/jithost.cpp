@@ -82,6 +82,12 @@ int JitHost::getIntConfigValue(const char* name, int defaultValue)
         return NCProfileConfig::TraceEnabled() ? 1 : 0;
     if (strcmp(name, "NcJitHintsEnabled") == 0)
         return NCProfileConfig::HasStaticJitHints() ? 1 : 0;
+    if (strcmp(name, "NcCurrentTierWeightMilli") == 0)
+        return NCProfileConfig::GetCurrentJitTierWeightMilli();
+    if (strcmp(name, "NcCurrentPgoWeightMilli") == 0)
+        return NCProfileConfig::GetCurrentJitPgoWeightMilli();
+    if (strcmp(name, "NcCurrentInlineBoostMilli") == 0)
+        return NCProfileConfig::GetCurrentJitInlineBoostMilli();
 
     StackSString str;
     SString(SString::Utf8Literal, name).ConvertToUnicode(str);

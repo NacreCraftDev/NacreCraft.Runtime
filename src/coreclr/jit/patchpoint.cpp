@@ -191,12 +191,15 @@ private:
     void TransformEntry(BasicBlock* block)
     {
         int initialCounterValue = JitConfig.TC_OnStackReplacement_InitialCounter();
+        int ncTierWeightMilli = (initialCounterValue > 0 || JitConfig.NcProfileTrace() != 0)
+                                    ? compiler->GetNcTierWeightMilli()
+                                    : 1000;
 
-        if (initialCounterValue > 0 && compiler->compNcTierWeightMilli != 1000)
+        if (initialCounterValue > 0 && ncTierWeightMilli != 1000)
         {
             int64_t scaledCounter =
-                (static_cast<int64_t>(initialCounterValue) * 1000 + compiler->compNcTierWeightMilli - 1) /
-                compiler->compNcTierWeightMilli;
+                (static_cast<int64_t>(initialCounterValue) * 1000 + ncTierWeightMilli - 1) /
+                ncTierWeightMilli;
             if (scaledCounter < 1)
                 scaledCounter = 1;
             else if (scaledCounter > 0x7fffffff)
@@ -212,7 +215,7 @@ private:
         if (JitConfig.NcProfileTrace() != 0)
         {
             printf("NCPROF: jit osr counter weightMilli=%d base=%d effective=%d\n",
-                   compiler->compNcTierWeightMilli, JitConfig.TC_OnStackReplacement_InitialCounter(),
+                   ncTierWeightMilli, JitConfig.TC_OnStackReplacement_InitialCounter(),
                    initialCounterValue);
         }
 

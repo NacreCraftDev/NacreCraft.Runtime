@@ -55,10 +55,14 @@ public:
     static int LookupTieringWeightMilli(const char* typeName);
     static int LookupPgoWeightMilli(const char* typeName);
 
-    // Root method currently being JIT-compiled on this thread, used to resolve
-    // method-level/overload/assembly-qualified hints from JitHost queries.
+    // Root method currently being JIT-compiled on this thread. The JIT reads
+    // pre-resolved numeric hints through fixed JitHost integer keys instead of
+    // formatting metadata names per compilation.
     static MethodDesc* SetCurrentJitMethod(MethodDesc* pMethodDesc);
     static MethodDesc* GetCurrentJitMethod();
+    static int GetCurrentJitTierWeightMilli();
+    static int GetCurrentJitPgoWeightMilli();
+    static int GetCurrentJitInlineBoostMilli();
 
     // Static JIT hints from nacre-jit.json (master switch: NC_STATIC_OPT, enabled by default).
     static bool StaticOptimizationsEnabled();
