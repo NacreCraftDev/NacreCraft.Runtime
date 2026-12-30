@@ -2409,6 +2409,24 @@ void CodeGen::genAllocLclFrame(unsigned frameSize, regNumber initReg, bool* pIni
 {
     assert(GetEmitter()->emitGeneratingPrologOrFuncletProlog());
 
+    // Check the thread's soft stack limit and probe the frame. JIT_StackProbe
+    // raises a managed StackOverflowException when the limit is reached.
+    // Only root function prologues are checked: funclet prologues run while an
+    // exception is being dispatched, possibly close to the soft limit, and must
+    // not trigger a nested overflow.
+    if ((frameSize > 0) && (m_compiler->funCurrentFunc()->funKind == FuncKind::FUNC_ROOT) &&
+        TargetArchitecture::IsX64 &&
+        (TargetOS::IsWindows || (TargetOS::IsUnix && !TargetOS::IsApplePlatform)))
+    {
+        GetEmitter()->emitIns_R_AR(INS_lea, EA_PTRSIZE, REG_STACK_PROBE_HELPER_ARG, REG_SPBASE, -(int)frameSize);
+        regSet.verifyRegUsed(REG_STACK_PROBE_HELPER_ARG);
+        genEmitHelperCall(CORINFO_HELP_STACK_PROBE, 0, EA_UNKNOWN);
+        if (initReg != REG_NA)
+        {
+            *pInitRegZeroed = false;
+        }
+    }
+
     if (frameSize == 0)
     {
         return;

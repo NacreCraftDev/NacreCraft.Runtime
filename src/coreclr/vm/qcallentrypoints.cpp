@@ -67,6 +67,7 @@
 
 #include "tailcallhelp.h"
 #include "JitQCallHelpers.h"
+#include "ncruntimeconfig_qcall.h"
 
 #include <minipal/entrypoints.h>
 
@@ -420,6 +421,11 @@ static const Entry s_QCall[] =
     DllImportEntry(ReflectionInvocation_RunModuleConstructor)
     DllImportEntry(ReflectionInvocation_CompileMethod)
     DllImportEntry(ReflectionInvocation_PrepareMethod)
+    DllImportEntry(NcRuntimeConfig_GetPrecompileMethodCount)
+    DllImportEntry(NcRuntimeConfig_GetPrecompileMethodKey)
+    DllImportEntry(NcRuntimeConfig_TracePrecompile)
+    DllImportEntry(NcRuntimeConfig_GetThreadPoolMinThreads)
+    DllImportEntry(NcRuntimeConfig_GetThreadPoolMaxThreads)
     DllImportEntry(ReflectionInvocation_PrepareDelegate)
 #ifdef FEATURE_COMINTEROP
     DllImportEntry(ReflectionInvocation_InvokeDispMethod)

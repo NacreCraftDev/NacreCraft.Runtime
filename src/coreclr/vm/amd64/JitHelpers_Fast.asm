@@ -23,6 +23,9 @@ EXTERN  g_card_table:QWORD
 EXTERN  g_region_shr:BYTE
 EXTERN  g_region_use_bitwise_write_barrier:BYTE
 EXTERN  g_region_to_generation_table:QWORD
+EXTERN  JIT_StackLimitCheck:PROC
+EXTERN  JIT_StackOverflowDispatch:PROC
+EXTERN  RtlCaptureContext:PROC
 
 ifdef FEATURE_MANUALLY_MANAGED_CARD_BUNDLES
 EXTERN g_card_bundle_table:QWORD
@@ -93,11 +96,14 @@ LEAF_END_MARKED JIT_CheckedWriteBarrier, _TEXT
 ; The procedure is needed to make sure that the "guard" page is pushed down below the allocated stack frame.
 ; The call to the helper will be emitted by JIT in the function/funclet prolog when large (larger than 0x3000 bytes) stack frame is required.
 ;
-; NOTE: this helper will NOT modify a value of rsp and can be defined as a leaf function.
+; NOTE: this helper will not modify the value of rsp on exit.
 
 PROBE_PAGE_SIZE equ 1000h
 
-LEAF_ENTRY JIT_StackProbe, _TEXT
+; The helper calls into the VM to check the thread's soft stack limit, so it
+; needs a real frame with unwind information. Without it a GC that suspended
+; the thread inside JIT_StackLimitCheck could not walk past this frame.
+NESTED_ENTRY JIT_StackProbe, _TEXT
         ; On entry:
         ;   r11 - points to the lowest address on the stack frame being allocated (i.e. [InitialSp - FrameSize])
         ;   rsp - points to some byte on the last probed page
@@ -105,6 +111,56 @@ LEAF_ENTRY JIT_StackProbe, _TEXT
         ;   rax - is not preserved
         ;   r11 - is preserved
         ;
+        ; Before probing, check the thread's soft stack limit. The limit is
+        ; the stack allocation base plus the reserved zone; crossing it throws
+        ; a managed StackOverflowException instead of letting the OS terminate
+        ; the process.
+        ; JIT_StackLimitCheck is a C++ function and follows the normal Windows
+        ; x64 calling convention, so it clobbers all volatile registers and
+        ; requires rsp to be 16-byte aligned at the call. Save the volatile
+        ; registers here: the JIT assumes that the stack probe helper preserves
+        ; every register except rax. In particular r10 (the secret stub
+        ; parameter / generic context) and the volatile xmm registers must be
+        ; preserved.
+        push_vol_reg rcx
+        push_vol_reg rdx
+        push_vol_reg r8
+        push_vol_reg r9
+        push_vol_reg r10
+        push_vol_reg r11
+        END_PROLOGUE
+
+        ; The stack pointer is not necessarily 16-byte aligned here: the number
+        ; of callee-saved registers pushed by the caller's prologue varies. Save
+        ; the current stack pointer, align down to 16 bytes and reserve a
+        ; scratch area below the pushed registers.
+        mov     rax, rsp
+        and     rsp, -16
+        sub     rsp, 256
+        movaps  0[rsp], xmm0
+        movaps  16[rsp], xmm1
+        movaps  32[rsp], xmm2
+        movaps  48[rsp], xmm3
+        movaps  64[rsp], xmm4
+        movaps  80[rsp], xmm5
+        mov     [rsp+96], rax     ; rax points at the saved r11
+
+        mov     rcx, [rax]        ; frameLow = lowest address of the frame being allocated
+        call    JIT_StackLimitCheck
+        test    eax, eax
+        jnz     StackOverflow
+
+        mov     rax, [rsp+96]
+        movaps  xmm0, 0[rsp]
+        movaps  xmm1, 16[rsp]
+        movaps  xmm2, 32[rsp]
+        movaps  xmm3, 48[rsp]
+        movaps  xmm4, 64[rsp]
+        movaps  xmm5, 80[rsp]
+        mov     rsp, rax
+
+        mov     r11, [rsp]        ; reload the frame low address saved above
+
         ; NOTE: this helper will probe at least one page below the one pointed by rsp.
 
         mov     rax, rsp               ; rax points to some byte on the last probed page
@@ -117,9 +173,34 @@ ProbeLoop:
         cmp     rax, r11
         jg      ProbeLoop              ; If (rax > r11), then we need to probe at least one more page.
 
+        pop     r11
+        pop     r10
+        pop     r9
+        pop     r8
+        pop     rdx
+        pop     rcx
         ret
 
-LEAF_END_MARKED JIT_StackProbe, _TEXT
+StackOverflow:
+        ; The frame would cross the soft limit. Capture the context here, where
+        ; the nonvolatile registers still hold the checked method's caller values,
+        ; then replace IP/SP with the caller's call site and let the VM unwind one
+        ; frame and dispatch the preallocated StackOverflowException.
+        mov     r10, [rsp+96]      ; stack pointer after the callee-saved pushes
+        mov     rdx, [r10+48]      ; ip = return address in the checked method's prologue
+        lea     r8,  [r10+56]      ; sp = stack pointer at the call site
+        sub     rsp, 4E0h          ; CONTEXT (4D0h) plus ip/sp slots; keeps 16-byte alignment
+        mov     [rsp+4D0h], rdx
+        mov     [rsp+4D8h], r8
+        mov     rcx, rsp
+        call    RtlCaptureContext
+        mov     rcx, rsp
+        mov     rdx, [rsp+4D0h]
+        mov     r8,  [rsp+4D8h]
+        call    JIT_StackOverflowDispatch
+        int     3
+
+NESTED_END_MARKED JIT_StackProbe, _TEXT
 
 LEAF_ENTRY JIT_ValidateIndirectCall, _TEXT
         ret

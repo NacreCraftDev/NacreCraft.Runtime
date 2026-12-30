@@ -8,6 +8,7 @@ if(FEATURE_INPROC_CRASHREPORT)
     include_directories(${CLR_DIR}/debug/crashreport)
 endif(FEATURE_INPROC_CRASHREPORT)
 include_directories(${CLR_SRC_NATIVE_DIR})
+include_directories(${CLR_SRC_NATIVE_DIR}/external)
 include_directories(${RUNTIME_DIR})
 
 # needed when zLib compression is used
@@ -365,6 +366,7 @@ set(VM_SOURCES_WKS
     multicorejitplayer.cpp # Condition="'$(FeatureMulticoreJIT)' == 'true'
     nativeeventsource.cpp
     nativelibrary.cpp
+    ncprofileconfig.cpp
     nativelibrarynative.cpp
     pendingload.cpp
     pinvokeoverride.cpp
@@ -472,6 +474,8 @@ set(VM_HEADERS_WKS
     multicorejit.h
     multicorejitimpl.h
     nativeeventsource.h
+    ncprofileconfig.h
+    ncruntimeconfig_qcall.h
     pendingload.h
     profdetach.h
     profilingenumerators.h

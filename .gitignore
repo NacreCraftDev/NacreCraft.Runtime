@@ -383,3 +383,6 @@ test:.cs
 
 # Copilot CLI local configuration
 .github/copilot/settings.local.json
+
+# Local-only tooling (release helper, scratch files)
+.local/

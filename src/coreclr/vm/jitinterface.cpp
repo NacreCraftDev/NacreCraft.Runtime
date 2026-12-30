@@ -25,6 +25,7 @@
 #include "dllimport.h"
 #include "callconvbuilder.hpp"
 #include "gcheaputilities.h"
+#include "ncprofileconfig.h"
 #include "comdelegate.h"
 #include "corprof.h"
 #include "eeprofinterfaces.h"
@@ -13412,6 +13413,19 @@ void CEECodeGenInfo::getEHinfo(
     EE_TO_JIT_TRANSITION();
 }
 
+struct NcJitMethodScope
+{
+    MethodDesc* m_previous;
+    explicit NcJitMethodScope(MethodDesc* pMethodDesc)
+        : m_previous(NCProfileConfig::SetCurrentJitMethod(pMethodDesc))
+    {
+    }
+    ~NcJitMethodScope()
+    {
+        NCProfileConfig::SetCurrentJitMethod(m_previous);
+    }
+};
+
 static CorJitResult invokeCompileMethod(EECodeGenManager *jitMgr,
                                        CEECodeGenInfo *comp,
                                        BYTE **nativeEntry,
@@ -13423,6 +13437,8 @@ static CorJitResult invokeCompileMethod(EECodeGenManager *jitMgr,
     ICorJitCompiler* jitCompiler;
     CorJitResult ret = CORJIT_SKIPPED;   // Note that CORJIT_SKIPPED is an error exit status code
     CORINFO_METHOD_INFO* methodInfo = comp->getMethodInfoInternal();
+    MethodDesc* ncJitMethod = (methodInfo != nullptr && methodInfo->ftn != nullptr) ? GetMethod(methodInfo->ftn) : nullptr;
+    NcJitMethodScope ncJitMethodScope(ncJitMethod);
 
 #if defined(ALLOW_SXS_JIT)
     jitCompiler = jitMgr->GetAltCompiler();

@@ -131,6 +131,7 @@ private:
     typedef SListTail<SListElem<NativeCodeVersion>> OptimizationQueue;
 
     OptimizationQueue m_methodsToOptimize;
+    OptimizationQueue m_priorityMethodsToOptimize;
     UINT32 m_countOfMethodsToOptimize;
     UINT32 m_countOfNewMethodsCalledDuringDelay;
     SArray<MethodDesc*>* m_methodsPendingCountingForTier1;

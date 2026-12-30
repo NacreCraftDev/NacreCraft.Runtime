@@ -2980,17 +2980,19 @@ StackFrame ExInfo::FindParentStackFrameHelper(CrawlFrame* pCF,
         pCurrentExInfo != NULL;
         pCurrentExInfo = (PTR_ExInfo)pCurrentExInfo->m_pPrevNestedInfo)
     {
-        // Check if the ExInfo has just been created.
-        if (pCurrentExInfo->m_ScannedStackRange.IsEmpty())
-        {
-            continue;
-        }
-
+        // An active catch funclet on the switched catcher stack temporarily clears its
+        // unwound stack range, so check the clause SP before skipping empty ranges.
         CallerStackFrame csfFunclet = pCurrentExInfo->m_csfEHClause;
         if (csfCurrent == csfFunclet)
         {
             sfResult = (StackFrame)pCurrentExInfo->m_csfEnclosingClause;
             break;
+        }
+
+        // Check if the ExInfo has just been created.
+        if (pCurrentExInfo->m_ScannedStackRange.IsEmpty())
+        {
+            continue;
         }
     }
 
@@ -3278,6 +3280,11 @@ PropagateForeignExceptionThroughNativeFrames(IN     PEXCEPTION_RECORD   pExcepti
 
 #endif // HOST_WINDOWS
 
+// Runs a catch funclet on the given (shallower) stack pointer instead of the current stack.
+// Implemented in amd64/AsmHelpers.asm on Windows and amd64/asmhelpers.S on Unix.
+extern "C" UINT_PTR NC_CallEHFuncletOnStack(void* throwable, void* pHandler, CONTEXT* pContext,
+                                            UINT_PTR* pFuncletCallerSP, UINT_PTR targetStack);
+
 void CallCatchFunclet(BYTE* pHandlerIP, REGDISPLAY* pvRegDisplay, ExInfo* exInfo)
 {
     CONTRACTL
@@ -3294,6 +3301,9 @@ void CallCatchFunclet(BYTE* pHandlerIP, REGDISPLAY* pvRegDisplay, ExInfo* exInfo
     exInfo->m_ScannedStackRange.ExtendUpperBound(exInfo->m_frameIter.m_crawl.GetRegisterSet()->SP);
     DWORD_PTR dwResumePC = 0;
     UINT_PTR callerTargetSp = 0;
+    // Set when the catcher's nonvolatile registers were materialized before the
+    // catch funclet ran on the catcher's stack (stack overflow path).
+    bool fNcNonvolatilesUpdated = false;
 
 #if defined(HOST_AMD64) && defined(HOST_WINDOWS)
     size_t targetSSP = exInfo->m_frameIter.m_crawl.GetRegisterSet()->SSP;
@@ -3328,7 +3338,58 @@ void CallCatchFunclet(BYTE* pHandlerIP, REGDISPLAY* pvRegDisplay, ExInfo* exInfo
 
         OBJECTREF throwable = exInfo->GetThrowable();
         throwable = PossiblyUnwrapThrowable(throwable, exInfo->m_frameIter.m_crawl.GetAssembly());
-        dwResumePC = pCodeManager->CallFunclet(throwable, pHandlerIP, pvRegDisplay, exInfo, false /* isFilterFunclet */);
+
+        // The stack overflow that led here has been handled by a catch clause.
+        // Re-enable the JIT prologue stack limit check for the handler body.
+        NC_ResetStackOverflowInProgress();
+
+#ifndef TARGET_OSX
+        if (OBJECTREFToObject(throwable) == OBJECTREFToObject(CLRException::GetPreallocatedStackOverflowException())
+            && !pMD->GetModule()->IsReadyToRun()
+            && !pMD->GetModule()->IsSystem())
+        {
+            // Stack overflow raised by the JIT prologue check: run the catch funclet on the
+            // catcher frame's stack instead of the stack where the overflow was detected.
+            // The funclet then runs with the stack space of its own frame (JVM-style
+            // unwound-handler semantics) and its physical stack layout matches the
+            // CallerStackFrame recorded for it.
+            //
+            // ReadyToRun funclets expect the frame layout of the original stack; moving
+            // them to the catcher stack corrupts their unwind state (observed as an
+            // internal CLR error when the reflection invoker's wrapping catch handled the
+            // overflow). Those methods keep the regular funclet invocation; the reserve
+            // zone is large enough for the catch body and any exception it throws.
+            //
+            // Materialize the catcher's nonvolatile registers into the context before the
+            // funclet reuses the stack below the catcher frame. The exception dispatch
+            // already ran on that stack, so the saved-register slots of the catcher's
+            // callee are clobbered; reading them later would corrupt the catcher's frame
+            // pointer and break the return path.
+            ExInfo::UpdateNonvolatileRegisters(pvRegDisplay->pCurrentContext, pvRegDisplay, FALSE);
+            // Point the context pointers at the context itself so that later stack walks
+            // (for example a GC triggered by the catch body) read the materialized values
+            // instead of the stack slots that the funclet reuses.
+#define CALLEE_SAVED_REGISTER(regname) pvRegDisplay->pCurrentContextPointers->regname = &pvRegDisplay->pCurrentContext->regname;
+            ENUM_CALLEE_SAVED_REGISTERS();
+#undef CALLEE_SAVED_REGISTER
+            fNcNonvolatilesUpdated = true;
+
+            // The funclet runs on the catcher's stack, which lies inside the stack
+            // range the exception has unwound. Temporarily clear the unwound range
+            // while the handler executes so GC stack walks treat the active handler
+            // (and its callees) as live frames instead of already-unwound frames.
+            ExInfo::StackRange savedScannedStackRange = exInfo->m_ScannedStackRange;
+            exInfo->m_ScannedStackRange.Reset();
+            dwResumePC = NC_CallEHFuncletOnStack(OBJECTREFToObject(throwable), (void*)pHandlerIP,
+                pvRegDisplay->pCurrentContext, &(exInfo->m_csfEHClause.SP),
+                (UINT_PTR)GetSP(pvRegDisplay->pCurrentContext));
+            exInfo->m_ScannedStackRange = savedScannedStackRange;
+        }
+        else
+#endif // !TARGET_OSX
+        {
+            dwResumePC = pCodeManager->CallFunclet(throwable, pHandlerIP, pvRegDisplay, exInfo, false /* isFilterFunclet */);
+        }
 
         FixContext(pvRegDisplay->pCurrentContext);
 
@@ -3399,7 +3460,10 @@ void CallCatchFunclet(BYTE* pHandlerIP, REGDISPLAY* pvRegDisplay, ExInfo* exInfo
     // Sync managed exception state, for the managed thread, based upon any active exception tracker
     pThread->SyncManagedExceptionState(false);
 
-    ExInfo::UpdateNonvolatileRegisters(pvRegDisplay->pCurrentContext, pvRegDisplay, FALSE);
+    if (!fNcNonvolatilesUpdated)
+    {
+        ExInfo::UpdateNonvolatileRegisters(pvRegDisplay->pCurrentContext, pvRegDisplay, FALSE);
+    }
     if (pHandlerIP != NULL)
     {
         pCodeManager->ResumeAfterCatch(pvRegDisplay->pCurrentContext, targetSSP, fIntercepted);

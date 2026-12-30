@@ -5637,6 +5637,100 @@ void HandleManagedFault(EXCEPTION_RECORD* pExceptionRecord, CONTEXT* pContext)
 
 #endif // !TARGET_UNIX
 
+#ifndef DACCESS_COMPILE
+// Set while a StackOverflowException raised by the JIT prologue check is being
+// dispatched. The dispatcher runs on the reserve zone above the soft stack
+// limit, so the check must not fire again until a managed handler is entered.
+static thread_local bool t_ncSOInProgress = false;
+
+void NC_ResetStackOverflowInProgress()
+{
+    t_ncSOInProgress = false;
+}
+
+// Fast check called from the JIT prologue helper. Returns 1 when the frame would
+// cross the soft stack limit. The actual context capture and dispatch happen in
+// JIT_StackOverflowDispatch, which is called from the assembly helper so that the
+// captured nonvolatile registers are the managed caller's values and not the
+// temporaries of this C++ function.
+extern "C" int JIT_StackLimitCheck(UINT_PTR frameLow)
+{
+    if (t_ncSOInProgress)
+    {
+        return 0;
+    }
+
+    Thread* pThread = GetThreadNULLOk();
+    if (pThread == NULL)
+    {
+        return 0;
+    }
+
+    UINT_PTR stackLimit = (UINT_PTR)pThread->GetCachedStackLimit();
+    UINT_PTR stackBase = (UINT_PTR)pThread->GetCachedStackBase();
+
+    if (stackLimit == 0 || stackBase <= stackLimit)
+    {
+        return 0;
+    }
+
+    // Keep a reserve zone above the hard stack limit for exception dispatch.
+    // The dispatch machinery (stack walking, managed helpers, funclet setup)
+    // runs on this reserve. The size is configurable in KB through
+    // NC_STACK_RESERVE_KB; the default is 384KB. At most half of the stack is
+    // reserved so that small thread stacks still have room to run. The cold
+    // path needs a CONTEXT plus dispatch space on Unix, so keep a 64KB floor.
+    static UINT_PTR s_ncReserveBytes = 0;
+    if (s_ncReserveBytes == 0)
+    {
+        const char* env = getenv("NC_STACK_RESERVE_KB");
+        int kb = (env != nullptr) ? atoi(env) : 0;
+        if (kb <= 0)
+        {
+            kb = 384;
+        }
+        s_ncReserveBytes = (UINT_PTR)kb * 1024;
+    }
+
+    UINT_PTR stackSize = stackBase - stackLimit;
+    UINT_PTR reserve = s_ncReserveBytes;
+    if (reserve < 64 * 1024)
+    {
+        reserve = 64 * 1024;
+    }
+    if (reserve > stackSize / 2)
+    {
+        reserve = stackSize / 2;
+    }
+    UINT_PTR softLimit = stackLimit + reserve;
+
+    if (frameLow >= softLimit)
+    {
+        return 0;
+    }
+
+    t_ncSOInProgress = true;
+    return 1;
+}
+
+// Called from the assembly helper with a context captured there, so that the
+// nonvolatile registers in it are the managed caller's values. Attributes the
+// exception to the caller of the method whose prologue check failed and
+// dispatches the preallocated StackOverflowException.
+extern "C" DECLSPEC_NORETURN void JIT_StackOverflowDispatch(CONTEXT* pContext, UINT_PTR ip, UINT_PTR sp)
+{
+    SetIP(pContext, ip);
+    SetSP(pContext, sp);
+
+    // The checked method has not established its frame yet. Attribute the
+    // exception to its caller at the call site, matching JVM semantics: the
+    // overflowing frame is skipped and the caller's try/catch can handle it.
+    Thread::VirtualUnwindCallFrame(pContext);
+
+    DispatchManagedException(CLRException::GetPreallocatedStackOverflowException(), pContext, NULL);
+}
+#endif // !DACCESS_COMPILE
+
 //
 // Init a new frame
 //

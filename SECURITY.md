@@ -2,17 +2,24 @@
 
 ## Supported Versions
 
-The .NET, .NET Core and ASP.NET Core support policy, including supported versions can be found at the [.NET and .NET Core Support Policy Page](https://dotnet.microsoft.com/platform/support/policy/dotnet-core).
+NacreCraft.Runtime is a customized fork of the .NET runtime. Security fixes are provided for the
+current `main` branch of this repository only. The upstream .NET support policy does not apply to
+this fork.
 
 ## Reporting a Vulnerability
 
-**Please do not open issues on GitHub for anything you think might have a security implication.**
+Please report suspected security vulnerabilities privately through
+[GitHub Security Advisories](https://github.com/NacreCraftDev/NacreCraft.Runtime/security/advisories/new),
+or by contacting the maintainers through the organization page at
+<https://github.com/NacreCraftDev>.
 
-Security issues and bugs should be reported privately to the Microsoft Security Response Center (MSRC), via the [MSRC Researcher Portal](https://msrc.microsoft.com/report/vulnerability/new).
+Do not open a public issue for a suspected vulnerability.
 
-You should receive a response within 24 hours. If for some reason you do not, please follow up via the [MSRC Researcher Portal](https://msrc.microsoft.com/report/vulnerability/), using the Message functionality found at the bottom of the Activity tab on your vulnerability report.
+Reports should include a description of the issue, the affected component, and a minimal
+reproduction when possible. We will acknowledge reports as soon as possible and keep the reporter
+informed about the assessment and the fix.
 
-Further information can be found in the MSRC [Report an issue and submission guidelines](https://www.microsoft.com/en-us/msrc/faqs-report-an-issue).
+## Upstream Issues
 
-Reports via MSRC may qualify for the Microsoft .NET Bug Bounty. Details of the Microsoft .NET Bounty Program including terms and conditions are at [https://aka.ms/corebounty](https://aka.ms/corebounty).
-
+If a vulnerability is present in unmodified upstream code, it may also be reported to the .NET
+team following the upstream [security policy](https://github.com/dotnet/runtime/blob/main/SECURITY.md).

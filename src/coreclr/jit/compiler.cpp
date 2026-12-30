@@ -28,6 +28,65 @@ XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 
 extern ICorJitHost* g_jitHost;
 
+int Compiler::GetNcTierWeightMilli()
+{
+    if (!compNcTierWeightQueried)
+    {
+        compNcTierWeightQueried = true;
+        compNcTierWeightMilli = 1000;
+        if (!compIsForInlining() && JitConfig.NcTierWeightsEnabled() != 0 && g_jitHost != nullptr)
+        {
+            int weightMilli = g_jitHost->getIntConfigValue("NcCurrentTierWeightMilli", 0);
+            if (weightMilli > 0)
+                compNcTierWeightMilli = weightMilli;
+        }
+    }
+    return compNcTierWeightMilli;
+}
+
+int Compiler::GetNcPgoWeightMilli()
+{
+    if (!compNcPgoWeightQueried)
+    {
+        compNcPgoWeightQueried = true;
+        compNcPgoWeightMilli = 1000;
+        if (!compIsForInlining() && compNcPgoHintEligible &&
+            JitConfig.NcPgoWeightsEnabled() != 0 && g_jitHost != nullptr)
+        {
+            int weightMilli = g_jitHost->getIntConfigValue("NcCurrentPgoWeightMilli", 0);
+            if (weightMilli > 0)
+                compNcPgoWeightMilli = weightMilli;
+        }
+    }
+    return compNcPgoWeightMilli;
+}
+
+int Compiler::GetNcInlineBoostMilli()
+{
+    if (!compNcInlineHintQueried)
+    {
+        compNcInlineHintQueried = true;
+        compNcInlineBoostMilli = 1000;
+        compNcInlineHintMatched = false;
+        if (!compIsForInlining() && JitConfig.NcJitHintsEnabled() != 0 && g_jitHost != nullptr)
+        {
+            int boostMilli = g_jitHost->getIntConfigValue("NcCurrentInlineBoostMilli", 0);
+            if (boostMilli > 0)
+            {
+                compNcInlineBoostMilli = boostMilli;
+                compNcInlineHintMatched = true;
+            }
+        }
+    }
+    return compNcInlineBoostMilli;
+}
+
+bool Compiler::NcInlineHintMatched()
+{
+    GetNcInlineBoostMilli();
+    return compNcInlineHintMatched;
+}
+
 unsigned Compiler::jitTotalMethodCompiled = 0;
 
 #if defined(DEBUG)
@@ -2424,6 +2483,15 @@ void Compiler::compInitOptions(JitFlags* jitFlags)
     fgPgoSynthesized = false;
     fgPgoConsistent  = false;
     fgPgoDynamic     = false;
+
+    compNcPgoWeightMilli = 1000;
+    compNcTierWeightMilli = 1000;
+    compNcInlineBoostMilli = 1000;
+    compNcInlineHintMatched = false;
+    compNcTierWeightQueried = false;
+    compNcPgoWeightQueried = false;
+    compNcInlineHintQueried = false;
+    compNcPgoHintEligible = jitFlags->IsSet(JitFlags::JIT_FLAG_BBOPT);
 
     if (jitFlags->IsSet(JitFlags::JIT_FLAG_BBOPT))
     {

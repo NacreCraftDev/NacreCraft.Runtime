@@ -30,10 +30,18 @@ namespace System.Threading
         private const int CpuUtilizationHigh = 95;
         private const int CpuUtilizationLow = 80;
 
+        private static readonly short NcMinWorkerThreads =
+            (short)Math.Clamp(NcRuntime.GetThreadPoolMinThreads(), 0, MaxPossibleThreadCount);
+        private static readonly short NcMaxWorkerThreads =
+            (short)Math.Clamp(NcRuntime.GetThreadPoolMaxThreads(), 0, MaxPossibleThreadCount);
         private static readonly short ForcedMinWorkerThreads =
-            AppContextConfigHelper.GetInt16ComPlusOrDotNetConfig("System.Threading.ThreadPool.MinThreads", "ThreadPool_ForceMinWorkerThreads", 0, false);
+            NcMinWorkerThreads > 0
+                ? NcMinWorkerThreads
+                : AppContextConfigHelper.GetInt16ComPlusOrDotNetConfig("System.Threading.ThreadPool.MinThreads", "ThreadPool_ForceMinWorkerThreads", 0, false);
         private static readonly short ForcedMaxWorkerThreads =
-            AppContextConfigHelper.GetInt16ComPlusOrDotNetConfig("System.Threading.ThreadPool.MaxThreads", "ThreadPool_ForceMaxWorkerThreads", 0, false);
+            NcMaxWorkerThreads > 0
+                ? NcMaxWorkerThreads
+                : AppContextConfigHelper.GetInt16ComPlusOrDotNetConfig("System.Threading.ThreadPool.MaxThreads", "ThreadPool_ForceMaxWorkerThreads", 0, false);
 
 #if TARGET_WINDOWS
         // Continuations of IO completions are dispatched to the ThreadPool from IO completion poller threads. This avoids

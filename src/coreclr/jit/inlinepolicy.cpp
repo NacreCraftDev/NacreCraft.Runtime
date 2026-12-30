@@ -947,6 +947,13 @@ void DefaultPolicy::DetermineProfitability(CORINFO_METHOD_INFO* methodInfo)
     JITDUMP("benefit multiplier=%g\n", m_Multiplier);
     JITDUMP("threshold=%d\n", threshold);
 
+    const bool ncInlineAccepted = (m_CalleeNativeSizeEstimate <= threshold);
+    if (JitConfig.NcProfileTrace() != 0 && m_RootCompiler->NcInlineHintMatched())
+    {
+        printf("NCPROF: jit inline profitability calleeIL=%u multiplier=%g threshold=%d calleeSize=%d accepted=%d\n",
+               m_CodeSize, m_Multiplier, threshold, m_CalleeNativeSizeEstimate, ncInlineAccepted ? 1 : 0);
+    }
+
     // Reject if callee size is over the threshold
     if (m_CalleeNativeSizeEstimate > threshold)
     {
@@ -1452,6 +1459,18 @@ void ExtendedDefaultPolicy::NoteInt(InlineObservation obs, int value)
                 JITDUMP("Callee has %s profile\n", m_HasProfileWeights ? "untrusted" : "no");
             }
 
+            const int ncInlineBoostMilli = m_RootCompiler->GetNcInlineBoostMilli();
+            if (ncInlineBoostMilli != 1000)
+            {
+                uint64_t scaledSize =
+                    (static_cast<uint64_t>(maxCodeSize) * static_cast<uint64_t>(ncInlineBoostMilli) + 999) / 1000;
+                if (scaledSize < 8)
+                    scaledSize = 8;
+                if (scaledSize > 4096)
+                    scaledSize = 4096;
+                maxCodeSize = static_cast<unsigned>(scaledSize);
+            }
+
             unsigned alwaysInlineSize = InlineStrategy::ALWAYS_INLINE_SIZE;
             if (m_InsideThrowBlock)
             {
@@ -1481,6 +1500,12 @@ void ExtendedDefaultPolicy::NoteInt(InlineObservation obs, int value)
                 // Callee too big, not a candidate
                 JITDUMP("Callee IL size %u exceeds maxCodeSize %u\n", m_CodeSize, maxCodeSize);
                 SetNever(InlineObservation::CALLEE_TOO_MUCH_IL);
+            }
+
+            if (JitConfig.NcProfileTrace() != 0 && m_RootCompiler->NcInlineHintMatched())
+            {
+                printf("NCPROF: jit inline candidate calleeIL=%u maxIL=%u boostMilli=%d decision=%d\n",
+                       m_CodeSize, maxCodeSize, ncInlineBoostMilli, static_cast<int>(m_Decision));
             }
             break;
         }
@@ -1876,7 +1901,9 @@ double ExtendedDefaultPolicy::DetermineMultiplier()
         //     for the whole caller.
         //
         const double profileTrustCoef = (double)JitConfig.JitExtDefaultPolicyProfTrust() / 10.0;
-        const double profileScale     = (double)JitConfig.JitExtDefaultPolicyProfScale() / 10.0;
+        const int ncPgoWeightMilli    = m_RootCompiler->GetNcPgoWeightMilli();
+        const double ncPgoWeight      = (double)ncPgoWeightMilli / 1000.0;
+        const double profileScale     = ((double)JitConfig.JitExtDefaultPolicyProfScale() / 10.0) * ncPgoWeight;
 
         double profileBoost;
         if (m_RootCompiler->fgHaveTrustedProfileWeights())
@@ -1897,7 +1924,13 @@ double ExtendedDefaultPolicy::DetermineMultiplier()
         }
         multiplier *= profileBoost;
 
-        JITDUMP("\nCallsite has profile data: %g.  Multiplier limited to %g.", m_ProfileFrequency, multiplier);
+        JITDUMP("\nCallsite has profile data: %g (NcPgoWeight=%g).  Multiplier limited to %g.", m_ProfileFrequency,
+                ncPgoWeight, multiplier);
+        if (JitConfig.NcProfileTrace() != 0)
+        {
+            printf("NCPROF: jit pgo policy frequency=%g weightMilli=%d profileScale=%g multiplier=%g\n",
+                   m_ProfileFrequency, ncPgoWeightMilli, profileScale, multiplier);
+        }
     }
 
     // Slow down if there are already too many locals
@@ -1948,6 +1981,13 @@ double ExtendedDefaultPolicy::DetermineMultiplier()
     }
 
 #endif // DEBUG
+
+    const int ncInlineBoostMilli = m_RootCompiler->GetNcInlineBoostMilli();
+    if (ncInlineBoostMilli != 1000)
+    {
+        multiplier *= static_cast<double>(ncInlineBoostMilli) / 1000.0;
+        JITDUMP("\nNacreCraft inline boost applied.  Multiplier increased to %g.", multiplier);
+    }
 
     return multiplier;
 }

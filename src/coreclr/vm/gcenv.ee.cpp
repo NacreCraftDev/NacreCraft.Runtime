@@ -24,6 +24,7 @@
 #include "configuration.h"
 #include "genanalysis.h"
 #include "eventpipeadapter.h"
+#include "ncprofileconfig.h"
 #include <minipal/memorybarrierprocesswide.h>
 
 // Finalizes a weak reference directly.
@@ -1259,10 +1260,19 @@ bool GCToEEInterface::GetBooleanConfigValue(const char* privateKey, const char* 
     }
 #endif
 
-    // these configuration values are given to us via startup flags.
+    // gcServer reflects the startup heap type, which ApplyRuntimePresets updates from nacre-runtime.json.
     if (strcmp(privateKey, "gcServer") == 0)
     {
         *value = g_heap_type == GC_HEAP_SVR;
+        return true;
+    }
+
+    bool ncValue = false;
+    if (NCProfileConfig::GetGcBoolOverride(privateKey, &ncValue))
+    {
+        *value = ncValue;
+        if (NCProfileConfig::TraceEnabled())
+            NCProfileConfig::Trace("gc bool override key=%s value=%d\n", privateKey, ncValue ? 1 : 0);
         return true;
     }
 
@@ -1315,6 +1325,15 @@ bool GCToEEInterface::GetIntConfigValue(const char* privateKey, const char* publ
       NOTHROW;
       GC_NOTRIGGER;
     } CONTRACTL_END;
+
+    int64_t ncValue = 0;
+    if (NCProfileConfig::GetGcIntOverride(privateKey, &ncValue))
+    {
+        *value = ncValue;
+        if (NCProfileConfig::TraceEnabled())
+            NCProfileConfig::Trace("gc int override key=%s value=%lld\n", privateKey, static_cast<long long>(ncValue));
+        return true;
+    }
 
     if (g_gcHeapHardLimitInfoSpecified)
     {

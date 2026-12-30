@@ -6,7 +6,55 @@
 #include "utilcode.h"
 #include "corjit.h"
 #include "jithost.h"
+#include "ncprofileconfig.h"
 #include "minipal/time.h"
+
+namespace
+{
+    char* LookupNcJitWeight(const char* name)
+    {
+        static const char kPgoPrefix[] = "NcPgoWeight:";
+        static const char kTierPrefix[] = "NcTierWeight:";
+        static const char kInlineBoostPrefix[] = "NcInlineBoost:";
+        bool isPgo = (strncmp(name, kPgoPrefix, sizeof(kPgoPrefix) - 1) == 0);
+        bool isTier = !isPgo && (strncmp(name, kTierPrefix, sizeof(kTierPrefix) - 1) == 0);
+        bool isInlineBoost = !isPgo && !isTier && (strncmp(name, kInlineBoostPrefix, sizeof(kInlineBoostPrefix) - 1) == 0);
+        if (!isPgo && !isTier && !isInlineBoost)
+            return nullptr;
+
+        int weightMilli = 0;
+        MethodDesc* currentJitMethod = NCProfileConfig::GetCurrentJitMethod();
+        if (isPgo)
+        {
+            if (currentJitMethod != nullptr)
+                weightMilli = NCProfileConfig::LookupPgoWeightMilliForMethod(currentJitMethod);
+            else
+                weightMilli = NCProfileConfig::LookupPgoWeightMilli(name + sizeof(kPgoPrefix) - 1);
+        }
+        else if (isTier)
+        {
+            if (currentJitMethod != nullptr)
+                weightMilli = NCProfileConfig::LookupTieringWeightMilliForMethod(currentJitMethod);
+            else
+                weightMilli = NCProfileConfig::LookupTieringWeightMilli(name + sizeof(kTierPrefix) - 1);
+        }
+        else
+        {
+            if (currentJitMethod != nullptr)
+                weightMilli = NCProfileConfig::LookupInlineBoostMilliForMethod(currentJitMethod);
+            else
+                weightMilli = NCProfileConfig::LookupInlineBoostMilliForKey(name + sizeof(kInlineBoostPrefix) - 1);
+        }
+
+        if (weightMilli <= 0)
+            return nullptr;
+
+        char* value = new char[16];
+        snprintf(value, 16, "%d", weightMilli);
+        NCProfileConfig::Trace("jit weight lookup key=%s milli=%d\\n", name, weightMilli);
+        return value;
+    }
+} // namespace
 
 void* JitHost::allocateMemory(size_t size)
 {
@@ -26,6 +74,21 @@ int JitHost::getIntConfigValue(const char* name, int defaultValue)
 {
     WRAPPER_NO_CONTRACT;
 
+    if (strcmp(name, "NcPgoWeightsEnabled") == 0)
+        return NCProfileConfig::HasPgoWeights() ? 1 : 0;
+    if (strcmp(name, "NcTierWeightsEnabled") == 0)
+        return NCProfileConfig::HasTieringWeights() ? 1 : 0;
+    if (strcmp(name, "NcProfileTrace") == 0)
+        return NCProfileConfig::TraceEnabled() ? 1 : 0;
+    if (strcmp(name, "NcJitHintsEnabled") == 0)
+        return NCProfileConfig::HasStaticJitHints() ? 1 : 0;
+    if (strcmp(name, "NcCurrentTierWeightMilli") == 0)
+        return NCProfileConfig::GetCurrentJitTierWeightMilli();
+    if (strcmp(name, "NcCurrentPgoWeightMilli") == 0)
+        return NCProfileConfig::GetCurrentJitPgoWeightMilli();
+    if (strcmp(name, "NcCurrentInlineBoostMilli") == 0)
+        return NCProfileConfig::GetCurrentJitInlineBoostMilli();
+
     if (!strcmp(name, "EnableHWIntrinsic"))
     {
         return g_pConfig->EnableHWIntrinsic() ? 1 : 0;
@@ -44,6 +107,10 @@ int JitHost::getIntConfigValue(const char* name, int defaultValue)
 const char* JitHost::getStringConfigValue(const char* name)
 {
     WRAPPER_NO_CONTRACT;
+
+    char* ncValue = LookupNcJitWeight(name);
+    if (ncValue != nullptr)
+        return ncValue;
 
     StackSString str;
     SString(SString::Utf8Literal, name).ConvertToUnicode(str);

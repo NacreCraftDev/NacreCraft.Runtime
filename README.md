@@ -1,73 +1,208 @@
-# .NET Runtime
+# NacreCraft.Runtime
 
-[![Build Status](https://dev.azure.com/dnceng-public/public/_apis/build/status/dotnet/runtime/runtime?branchName=main)](https://dev.azure.com/dnceng-public/public/_build/latest?definitionId=129&branchName=main)
-[![Help Wanted](https://img.shields.io/github/issues/dotnet/runtime/help%20wanted?style=flat-square&color=%232EA043&label=help%20wanted)](https://github.com/dotnet/runtime/labels/help%20wanted)
-[![Good First Issue](https://img.shields.io/github/issues/dotnet/runtime/good%20first%20issue?style=flat-square&color=%232EA043&label=good%20first%20issue)](https://github.com/dotnet/runtime/labels/good%20first%20issue)
-[![Discord](https://img.shields.io/discord/732297728826277939?style=flat-square&label=Discord&logo=discord&logoColor=white&color=7289DA)](https://aka.ms/dotnet-discord)
+A customized CLR (CoreCLR) repository for the environment required by NacreCraft.
 
-* [What is .NET?](#what-is-net)
-* [How can I contribute?](#how-can-i-contribute)
-* [Reporting security issues and security bugs](#reporting-security-issues-and-security-bugs)
-* [Filing issues](#filing-issues)
-* [Useful Links](#useful-links)
-* [.NET Foundation](#net-foundation)
-* [License](#license)
+This repository is a fork of [dotnet/runtime](https://github.com/dotnet/runtime.git). It is not
+affiliated with or endorsed by the .NET Foundation or Microsoft.
 
-This repo contains the code to build the .NET runtime, libraries and shared host (`dotnet`) installers for
-all supported platforms, as well as the sources to .NET runtime and libraries.
+## Customizations
 
-## What is .NET?
+This fork adds JVM-style **catchable stack overflow** support to CoreCLR. On Windows x64 and
+Linux x64, a stack overflow detected by the JIT prologue check is raised as a managed
+`StackOverflowException` instead of terminating the process, and the catch handler runs on the
+catcher frame's stack. No vectored-exception-handler fallback is involved.
 
-Official Starting Page: <https://dotnet.microsoft.com>
+### Changed components
 
-* [How to use .NET](https://learn.microsoft.com/dotnet/core/get-started) (with VS, VS Code, command-line CLI)
-  * [Install official releases](https://dotnet.microsoft.com/download)
-  * [Documentation](https://learn.microsoft.com/dotnet/core) (Get Started, Tutorials, Porting from .NET Framework, API reference, ...)
-    * [Deploying apps](https://learn.microsoft.com/dotnet/core/deploying)
-* [Support](https://github.com/dotnet/core/blob/main/support.md) (Releases, OS Versions, ...)
-* [Roadmap](https://github.com/dotnet/core/blob/main/roadmap.md)
+| Component | File | Change |
+|---|---|---|
+| JIT | `src/coreclr/jit/codegenxarch.cpp` | `genAllocLclFrame` emits `lea r11, [rsp-frameSize]` + `call JIT_StackProbe` for root prologues with `frameSize > 0`. |
+| JIT helper (asm) | `src/coreclr/vm/amd64/JitHelpers_Fast.asm` (Windows), `src/coreclr/vm/amd64/jithelpers_fast.S` (Linux) | `JIT_StackProbe` has a real unwindable frame, preserves all volatile registers the JIT assumes are preserved, aligns `rsp` before calling into the VM, and has a cold path that captures a `CONTEXT` and dispatches the SOE. The Linux version uses a fixed `rbp` CFA, preserves the SysV volatile GPRs and `xmm0-15`, corrects the captured `RBP`, and retains the rsp-advancing probe loop. |
+| VM (EH) | `src/coreclr/vm/excep.cpp` | `JIT_StackLimitCheck(frameLow)` compares against the thread soft limit; `JIT_StackOverflowDispatch(ctx, ip, sp)` attributes the exception to the caller's call site, unwinds one frame and dispatches the preallocated SOE. `NC_STACK_RESERVE_KB` configures the reserve. |
+| VM (EH) | `src/coreclr/vm/exceptionhandling.cpp` | `CallCatchFunclet` runs the catch funclet of the preallocated SOE on the catcher frame's stack (`NC_CallEHFuncletOnStack`), after materializing the catcher's nonvolatile registers into the context. Normal exceptions keep the original path. |
+| VM (asm) | `src/coreclr/vm/amd64/AsmHelpers.asm` (Windows), `src/coreclr/vm/amd64/asmhelpers.S` (Linux) | `NC_CallEHFuncletOnStack` switches the stack to the catcher frame's SP, calls `CallEHFunclet`, then restores the original stack. |
+| VM (header) | `src/coreclr/vm/excep.h` | Declaration used by the catch path. |
+| CoreLib | — | Unchanged. The exception type remains `System.StackOverflowException`. |
 
-## How can I contribute?
+### How it works
 
-We welcome contributions! Many people all over the world have helped make this project better.
+1. **Soft limit.** `softLimit = Thread::m_CacheStackLimit + reserve`. The reserve is the shadow
+   zone used by exception dispatch and by the catch body. The default is 384 KB, configurable in
+   KB through `NC_STACK_RESERVE_KB`, and capped at half of the thread stack.
+2. **Prologue check.** Before the frame is established, the JIT compares `frameLow = rsp - frameSize`
+   with `softLimit`. Crossing it throws the **preallocated** `StackOverflowException`, so no
+   allocation or resource loading can overflow again.
+3. **Attribution to the caller.** The checked method has no frame yet, so the exception context is
+   the caller's call site (return address and caller SP) and `VirtualUnwindCallFrame` moves one
+   frame out. The overflowing frame therefore does not appear in the stack trace, and the caller's
+   `try/catch` can handle the exception.
+4. **Context captured in assembly.** The `CONTEXT` must be captured while the nonvolatile
+   registers still hold the managed caller's values. Capturing inside the C++ helper would record
+   the helper's own temporaries (observed: `R15` holding the fault IP), which corrupts the native
+   call chain when the context is restored.
+5. **Physical unwind of the catch funclet.** CoreCLR funclets normally run on the throwing stack.
+   For this SOE a JIT-compiled catch funclet outside CoreLib is invoked on the catcher frame's
+   stack, so the catch body has the stack space of its own frame and the funclet's physical layout
+   matches its `CallerStackFrame`. CoreLib catches and ReadyToRun funclets (including the reflection
+   invoker's wrapping catch) keep the regular throwing-stack invocation; the reserve provides room
+   for their catch body and for any exception it throws.
+6. **Nonvolatile registers materialized first.** Reusing the stack below the catcher frame
+   overwrites the slots where the catcher's callee saved `rbp/rbx/r12-r15`. The catcher's
+   nonvolatile registers are therefore materialized into the context **before** the funclet runs,
+   and the context pointers are redirected to the context so GC stack walks read the correct
+   values.
+7. **Suppression during dispatch.** While the SOE is being dispatched, the JIT check returns
+   immediately so the dispatcher's own prologues cannot trigger a nested overflow. The flag is
+   cleared before the catch funclet runs. Funclet prologues never carry the check.
 
-* [Contributing](CONTRIBUTING.md) explains what kinds of contributions we welcome
-* [Workflow Instructions](docs/workflow/README.md) explains how to build and test
-* [Dogfooding .NET](docs/project/dogfooding.md) explains how to get nightly builds of the runtime and its libraries to test them in your own projects.
+### Observed behavior
 
-## Reporting security issues and security bugs
+- A stack overflow raised by deep recursion is catchable with `catch (StackOverflowException)` or
+  `catch (Exception)`; repeated overflows, `GC.Collect()` inside the catch, local writes and return
+  values inside the catch, and `localloc` frames all work.
+- A catch above a `System.Reflection.MethodBase.Invoke` frame works: the reflection invoker's
+  CoreLib catch runs on the throwing stack and wraps the overflow in `TargetInvocationException`,
+  which the caller can catch.
+- The Linux x64 build passes the same test set: direct and repeated overflows, `GC.Collect()` inside
+  the catch, catch return values, reflection invoke, and `NC_STACK_RESERVE_KB=16` (reserve floor).
+- The NacreCraft dedicated server runs on a build of this fork (ready in ~2 s, listening on
+  port 25565, main loop running without exceptions).
+- `Exception.StackTrace` for the preallocated SOE is `null` (CoreCLR intentionally skips stack
+  trace capture for stack overflow); this is accepted.
 
-Security issues and bugs should be reported privately to the Microsoft Security Response Center (MSRC) via the [MSRC Researcher Portal](https://msrc.microsoft.com/report/vulnerability/new). You should receive a response within 24 hours. Further information can be found in the [Security TechCenter](https://www.microsoft.com/msrc/faqs-report-an-issue). You can also find these instructions in this repo's [Security doc](SECURITY.md).
+### Configuration and limits
 
-Also see info about related [Microsoft .NET Bounty Program](https://www.microsoft.com/msrc/bounty-dot-net-core).
+- `NC_STACK_RESERVE_KB`: reserve size in KB (default 384, capped at `stackSize / 2`), read once per
+  process.
+- Windows x64 and Linux x64; macOS and arm64 ports of the assembly pieces are not implemented.
+- `finally`/`filter` funclets still run on the throwing stack; debugger/profiler and thread-pool
+  regressions have not been validated.
+- Only JIT-compiled catch funclets outside CoreLib get the catcher-stack layout. CoreLib and
+  ReadyToRun catches (including the reflection invoker) run on the throwing stack and rely on the
+  reserve.
+- The check is currently a call per frame; inlining it as `cmp`/`jb` plus a cold stub is planned.
 
-## Filing issues
+### Startup profile weights (experimental)
 
-This repo should contain issues that are tied to the runtime, the class libraries and frameworks, the installation of the `dotnet` binary (sometimes known as the `muxer`) and the installation of the .NET runtime and libraries.
+The runtime can read optional JSON files during CLR startup, before any managed code runs, from a
+config directory resolved in this order: `NC_CONFIG_DIR` environment variable, the host-provided
+`APP_CONTEXT_BASE_DIRECTORY` (`AppContext.BaseDirectory`), then the executable's directory (for
+custom hosts without `APP_CONTEXT_BASE_DIRECTORY`). They let a frequently restarted application
+provide static hotness hints instead of waiting for tiered compilation and dynamic PGO to warm up:
 
-For other issues, please file them to their appropriate sibling repos. We have links to many of them on [our new issue page](https://github.com/dotnet/runtime/issues/new/choose).
+- `nacre-tiering.json`: per-type/per-method tier-promotion weights.
+- `nacre-pgo.json`: per-type/per-method PGO optimization weights.
 
-## Useful Links
+Both files are optional and share one key syntax:
+`TypePattern[:MethodPattern[(ParameterTypes)]][, AssemblyName]`. A JSON object (comments allowed)
+maps a key to a positive number:
 
-* [.NET source index](https://source.dot.net) / [.NET Framework source index](https://referencesource.microsoft.com)
-* [API Reference docs](https://learn.microsoft.com/dotnet/api)
-* [.NET API Catalog](https://apisof.net) (incl. APIs from daily builds and API usage info)
-* [API docs writing guidelines](https://github.com/dotnet/dotnet-api-docs/wiki) - useful when writing /// comments
-* [.NET Discord Server](https://aka.ms/dotnet-discord) - a place to discuss the development of .NET and its ecosystem
+```json
+{
+  "NacreCraft.Network.PacketProcessor": 30.0,
+  "NacreCraft.World.ChunkManager:Update*": 2.0,
+  "NacreCraft.Network.PacketProcessor:Handle(System.Int32), NacreCraft.Network": 8.0
+}
+```
 
-## .NET Foundation
+Type names use canonical metadata names: namespace separated by `.`, nested types by `+`
+(`Namespace.Outer+Inner`), generic type definitions keep the backtick arity suffix
+(``System.Collections.Generic.List`1``). Optional method keys append `:Method`; optional parameter
+signatures `(System.Int32,System.String)` disambiguate overloads (canonical `System.*` primitive names,
+nested `+`, generic definitions/constructed types, arrays `[]`, byref `&`, pointer `*`; return types
+are not included). Optional `, AssemblyName` restricts matching to one simple assembly name
+(case-insensitive, `.dll` optional). `*` and `?` wildcards are supported in type and method name
+patterns. More specific entries win (method over type, signature over none, assembly-qualified over
+unqualified, exact over wildcard); dynamic methods and non-TypeDef types are ignored. Missing files
+are silent; malformed files print a warning to stderr and are ignored; invalid entries are skipped.
 
-.NET Runtime is a [.NET Foundation](https://www.dotnetfoundation.org/projects) project.
+Tiering weights (`nacre-tiering.json`, range `0.01`-`100.0`, default `1.0`):
 
-There are many .NET related projects on GitHub.
+- Call-count threshold for each method's code version is scaled to `ceil(baseThreshold / weight)`,
+  clamped to `[1, 65535]` (applied after the existing cast-helper halving rule).
+- Methods whose effective weight is greater than `1.0` are placed in a high-priority optimization
+  queue so they are jit-compiled ahead of normal methods.
+- Methods whose effective weight is greater than `1.0` bypass the initial call-counting delay
+  individually; unconfigured/weight `<= 1.0` methods keep the normal delay and cold paths are
+  unaffected.
+- OSR: the JIT scales `TC_OnStackReplacement_InitialCounter` by `1 / weight` (rounded up, minimum 1)
+  for the root method, so loops in configured types/methods trigger OSR sooner.
 
-* [.NET home repo](https://github.com/Microsoft/dotnet) - links to 100s of .NET projects, from Microsoft and the community.
-* [ASP.NET Core home](https://learn.microsoft.com/aspnet/core) - the best place to start learning about ASP.NET Core.
+PGO weights (`nacre-pgo.json`, range `0.05`-`16.0`, default `1.0`):
 
-This project has adopted the code of conduct defined by the [Contributor Covenant](https://contributor-covenant.org) to clarify expected behavior in our community. For more information, see the [.NET Foundation Code of Conduct](https://www.dotnetfoundation.org/code-of-conduct).
+- The weight multiplies the JIT's profile-scale coefficient for the default `ExtendedDefaultPolicy`
+  inliner when the root method has profile weights. With trusted profile data the formula is
+  `multiplier *= (1 - profTrust) + min(profileFrequency, 1) * (profScale * pgoWeight)`; without
+  trusted profile data it is `multiplier *= min(profileFrequency, 1) * (profScale * pgoWeight)`.
+  Weights above `1.0` make PGO-hot callsites in the configured type/method more attractive to inline;
+  weights below `1.0` dampen the profile influence.
+- In this version the PGO weight applies to profile-driven inlining in `ExtendedDefaultPolicy` only
+  and only when profile data exists.
 
-General .NET OSS discussions: [.NET Foundation Discussions](https://github.com/dotnet-foundation/Home/discussions)
+Set `NC_PROFILE_TRACE=1` to print startup config loading, matched tiering weights/thresholds, queue
+priority, per-method delay bypass, OSR/JIT weight lookups, and malformed-entry details to stderr.
+
+Static JIT hints are read from an optional `nacre-jit.json` in the same directory (enabled by default,
+disable with `NC_STATIC_OPT=0`). It supports type and method `tier1` (skip Tier0 and compile
+optimized on first JIT), `inlineBoost` (multiply inline size limit and profitability), `blocks`
+(static basic-block weights injected as fallback PGO profile), `devirt` (guarded-devirtualization
+likely class per IL offset) and `precompile` (methods prepared in the background after loader
+injection). Keys support overload signatures, wildcards, assembly qualifiers, and closed generic
+type/method arguments for precompilation. After injection hooks/code rewrites are installed, the
+loader calls `System.Runtime.CompilerServices.NcRuntime.NotifyLoaderReady()`; a background thread
+resolves matching types/methods (loading an explicitly assembly-qualified assembly if necessary) and
+calls `RuntimeHelpers.PrepareMethod` without executing methods or triggering static constructors
+(`WaitForPrecompile(ms)` waits for completion). Static `blocks`/`devirt` are fallback-only: dynamic
+or ReadyToRun PGO data takes precedence so long-running processes optimize from runtime behavior
+rather than static guesses. See
+[docs/design/nacre-static-prestart-optimizations.md](docs/design/nacre-static-prestart-optimizations.md)
+for the full configuration reference, implementation overview and integration notes.
+
+Runtime role presets are read from an optional `nacre-runtime.json` in the same directory (enabled by
+default, disable with `NC_RUNTIME_OPT=0`). Its `gc` object sets CoreCLR GC configuration keys
+(`server`, `concurrent`, `retainVM`, `noAffinitize`, `cpuGroup`, `largePages`, `gen0Size`, `lohThreshold`,
+`heapCount`, `heapHardLimit`, `dynamicAdaptationMode`, and related boolean/integer keys) before GC
+initialization; its `threadPool` object sets `minThreads`/`maxThreads` (`0` disables an override, valid
+values `1`–`32767`) for the managed portable thread pool, overriding matching
+`System.Threading.ThreadPool.*` configuration values. Overridden GC keys take precedence over matching
+runtimeconfig/environment values; values are validated by the existing GC and ThreadPool configuration
+logic.
+
+Limits: weight/JIT hints match metadata type/method definitions (generic definitions share a weight;
+constructed generic syntax is for precompilation); parameter signatures cover parameter types only
+(return-type-only IL overloads share configuration); wildcards are limited to type/method name
+patterns; ThreadPool presets apply only when `UseWindowsThreadPool` is not enabled; config files are
+read once at startup and not reloaded; static block/devirt hints are ignored whenever dynamic or R2R
+PGO data exists by design.
+
+## Building
+
+On Windows, from the repository root:
+
+```bat
+build.cmd -subset clr -configuration Release
+```
+
+The CLR output is placed in `artifacts/bin/coreclr/<os>.<arch>.<configuration>` (for example
+`artifacts/bin/coreclr/windows.x64.Release`).
+
+On Linux x64, the runtime and CoreLib subsets are enough for the overlay:
+
+```bash
+./build.sh clr.runtime+clr.corelib -c Release -arch x64
+```
+
+The output is `artifacts/bin/coreclr/linux.x64.Release`. The build used the repository-pinned .NET
+SDK 10.0.115 and the usual Linux native prerequisites (clang, cmake, ninja, ICU, OpenSSL,
+libunwind, zlib).
+
+If the repository path contains characters that the native build cannot handle (such as `#`), the
+build script automatically creates a junction under `%TEMP%\nc-runtime` and builds through it.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution workflow, and
+[CODE-OF-CONDUCT.md](CODE-OF-CONDUCT.md) for community expectations.
 
 ## License
 
-.NET (including the runtime repo) is licensed under the [MIT](LICENSE.TXT) license.
+The runtime sources are licensed under the [MIT](LICENSE.TXT) license. Third-party components and
+their licenses are listed in [THIRD-PARTY-NOTICES.TXT](THIRD-PARTY-NOTICES.TXT).
